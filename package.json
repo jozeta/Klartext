@@ -36,7 +36,7 @@
     "dompurify": "^3.1.7",
     "katex": "^0.18.10",
     "lucide-react": "^0.454.0",
-    "mermaid": "^11.4.0",
+    "mermaid": "^12.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "rehype-katex": "^7.0.1",
