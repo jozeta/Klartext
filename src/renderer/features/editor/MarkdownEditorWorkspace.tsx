@@ -387,7 +387,11 @@ export const MarkdownEditorWorkspace: React.FC<{
   const viewRef = useRef<EditorView | null>(null)
   const previewContainerRef = useRef<HTMLDivElement | null>(null)
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  // The editor's text, read when needed (converting a large document to a string on every
+  // keystroke is expensive); falls back to the last content prop when no view exists.
   const latestContentRef = useRef(content)
+  latestContentRef.current = content
+  const currentDocText = () => viewRef.current?.state.doc.toString() ?? latestContentRef.current
   const lastHandledCommandNonceRef = useRef<number | null>(null)
   const lastHandledTextInsertNonceRef = useRef<number | null>(null)
   const workspaceDocumentsRef = useRef<WorkspaceDocEntry[]>(workspaceDocuments)
@@ -858,7 +862,7 @@ export const MarkdownEditorWorkspace: React.FC<{
       clearTimeout(footnoteHideTimerRef.current)
       footnoteHideTimerRef.current = null
     }
-    const docText = viewRef.current?.state.doc.toString() ?? latestContentRef.current
+    const docText = currentDocText()
     const lines = docText.split('\n')
     const escapedId = footnoteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const defRegex = new RegExp(`^\\[\\^${escapedId}\\]:\\s*(.*)$`)
@@ -1112,7 +1116,7 @@ export const MarkdownEditorWorkspace: React.FC<{
       const sel =
         view && view.state.selection.main.from < view.state.selection.main.to
           ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
-          : latestContentRef.current
+          : currentDocText()
       const slackMd = convertMarkdownToSlack(sel)
       ;(window as any).__klartextCopiedExportText = slackMd
       navigator.clipboard?.writeText(slackMd).catch(() => {})
@@ -1120,7 +1124,7 @@ export const MarkdownEditorWorkspace: React.FC<{
       const sel =
         view && view.state.selection.main.from < view.state.selection.main.to
           ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
-          : latestContentRef.current
+          : currentDocText()
       const jiraMd = convertMarkdownToJira(sel)
       ;(window as any).__klartextCopiedExportText = jiraMd
       navigator.clipboard?.writeText(jiraMd).catch(() => {})
@@ -1128,7 +1132,7 @@ export const MarkdownEditorWorkspace: React.FC<{
       const sel =
         view && view.state.selection.main.from < view.state.selection.main.to
           ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
-          : latestContentRef.current
+          : currentDocText()
       const gfmMd = convertMarkdownToGfm(sel)
       ;(window as any).__klartextCopiedExportText = gfmMd
       navigator.clipboard?.writeText(gfmMd).catch(() => {})
@@ -1138,7 +1142,7 @@ export const MarkdownEditorWorkspace: React.FC<{
       const sel = view
         ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
         : ''
-      onTriggerAIQuickActionRef.current('improve', sel || latestContentRef.current)
+      onTriggerAIQuickActionRef.current('improve', sel || currentDocText())
     } else if (command === 'open-mermaid-builder') {
       setMermaidBuilderTarget({})
     } else if (command === 'open-icon-picker') {
@@ -1832,10 +1836,6 @@ export const MarkdownEditorWorkspace: React.FC<{
         // Edits made in the editor (not external syncs) go to the current onChangeContent prop.
         contentChangeListener(() => onChangeContentRef.current),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            latestContentRef.current = update.state.doc.toString()
-          }
-
           if (update.selectionSet || update.docChanged) {
             const sel = update.state.selection.main
 

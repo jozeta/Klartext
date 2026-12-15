@@ -2,9 +2,11 @@ import {
   Decoration,
   type DecorationSet,
   EditorView,
+  ViewPlugin,
+  type ViewUpdate,
   WidgetType
 } from '@codemirror/view'
-import { StateField } from '@codemirror/state'
+import type { EditorState, Text } from '@codemirror/state'
 import katex from 'katex'
 import { sanitizePreviewHtml } from '../../security/sanitize-markup'
 import { highlightCodeToHtml } from '../../../shared/markdown/syntax-highlight'
@@ -23,16 +25,23 @@ import { renderUntitledIconToSvgHtml } from '../../../shared/icons/untitled-icon
 
 export type WorkspaceDocumentEntry = WorkspaceDocEntry
 
+// Widgets don't store document positions. A widget whose content is unchanged then stays equal
+// (eq) when text above it is edited, so CodeMirror keeps its DOM instead of re-rendering every
+// KaTeX, Mermaid, table and code widget below the cursor on each keystroke. Positions are looked
+// up when the user clicks: `view.posAtDOM` on any node of a widget gives the widget's start.
+function widgetPos(view: EditorView, event: Event): number {
+  return view.posAtDOM(event.currentTarget as Node)
+}
+
 class InlineFootnoteRefWidget extends WidgetType {
   constructor(
-    private footnoteId: string,
-    private fromPos: number
+    private footnoteId: string
   ) {
     super()
   }
 
   eq(other: InlineFootnoteRefWidget): boolean {
-    return this.footnoteId === other.footnoteId && this.fromPos === other.fromPos
+    return this.footnoteId === other.footnoteId
   }
 
   toDOM(): HTMLElement {
@@ -52,7 +61,6 @@ class InlineBookmarkCardWidget extends WidgetType {
     private url: string,
     private domain: string,
     private description: string,
-    private targetPos: number,
     private onNavigate: (target: string, isWiki: boolean) => void
   ) {
     super()
@@ -63,8 +71,7 @@ class InlineBookmarkCardWidget extends WidgetType {
       this.title === other.title &&
       this.url === other.url &&
       this.domain === other.domain &&
-      this.description === other.description &&
-      this.targetPos === other.targetPos
+      this.description === other.description
     )
   }
 
@@ -110,7 +117,7 @@ class InlineBookmarkCardWidget extends WidgetType {
     editBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
       e.stopPropagation()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
 
@@ -123,14 +130,13 @@ class InlineBookmarkCardWidget extends WidgetType {
 class InlineUntitledIconWidget extends WidgetType {
   constructor(
     private iconName: string,
-    private svgHtml: string,
-    private targetPos: number
+    private svgHtml: string
   ) {
     super()
   }
 
   eq(other: InlineUntitledIconWidget): boolean {
-    return this.iconName === other.iconName && this.targetPos === other.targetPos
+    return this.iconName === other.iconName
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -142,7 +148,7 @@ class InlineUntitledIconWidget extends WidgetType {
     span.innerHTML = this.svgHtml
     span.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return span
@@ -151,14 +157,13 @@ class InlineUntitledIconWidget extends WidgetType {
 
 class TaskCheckboxWidget extends WidgetType {
   constructor(
-    private checked: boolean,
-    private pos: number
+    private checked: boolean
   ) {
     super()
   }
 
   eq(other: TaskCheckboxWidget): boolean {
-    return this.checked === other.checked && this.pos === other.pos
+    return this.checked === other.checked
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -170,8 +175,9 @@ class TaskCheckboxWidget extends WidgetType {
     input.addEventListener('mousedown', (e) => {
       e.preventDefault()
       const replacement = this.checked ? '[ ]' : '[x]'
+      const pos = widgetPos(view, e)
       view.dispatch({
-        changes: { from: this.pos, to: this.pos + 3, insert: replacement }
+        changes: { from: pos, to: pos + 3, insert: replacement }
       })
     })
     return input
@@ -181,8 +187,7 @@ class TaskCheckboxWidget extends WidgetType {
 class InlineMathWidget extends WidgetType {
   constructor(
     private latex: string,
-    private displayMode: boolean,
-    private targetPos: number
+    private displayMode: boolean
   ) {
     super()
   }
@@ -190,8 +195,7 @@ class InlineMathWidget extends WidgetType {
   eq(other: InlineMathWidget): boolean {
     return (
       this.latex === other.latex &&
-      this.displayMode === other.displayMode &&
-      this.targetPos === other.targetPos
+      this.displayMode === other.displayMode
     )
   }
 
@@ -213,7 +217,7 @@ class InlineMathWidget extends WidgetType {
     }
     wrapper.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return wrapper
@@ -263,8 +267,8 @@ class InlineImageOrDrawingWidget extends WidgetType {
     private rawUrl: string,
     private rootId: string,
     private isExcalidraw: boolean,
-    private fromPos: number,
-    private toPos: number,
+    /** Length of the `![alt](url "title")` source this widget replaces. */
+    private sourceLength: number,
     private onEditExcalidraw: (relPath: string) => void,
     private onOpenImageLightbox?: (info: {
       src: string
@@ -281,8 +285,7 @@ class InlineImageOrDrawingWidget extends WidgetType {
       this.rawUrl === other.rawUrl &&
       this.rootId === other.rootId &&
       this.isExcalidraw === other.isExcalidraw &&
-      this.fromPos === other.fromPos &&
-      this.toPos === other.toPos
+      this.sourceLength === other.sourceLength
     )
   }
 
@@ -330,10 +333,11 @@ class InlineImageOrDrawingWidget extends WidgetType {
     }) => {
       const formattedAlt = formatImageAltMetadata(nextMeta)
       const updatedMarkdown = `![${formattedAlt}](${this.rawUrl})`
+      const from = view.posAtDOM(outerRow)
       view.dispatch({
         changes: {
-          from: this.fromPos,
-          to: this.toPos,
+          from,
+          to: from + this.sourceLength,
           insert: updatedMarkdown
         }
       })
@@ -627,14 +631,13 @@ export function renderTableCellInlineHtml(rawCell: string): string {
 
 class InlineTableWidget extends WidgetType {
   constructor(
-    private rawTable: string,
-    private targetPos: number
+    private rawTable: string
   ) {
     super()
   }
 
   eq(other: InlineTableWidget): boolean {
-    return this.rawTable === other.rawTable && this.targetPos === other.targetPos
+    return this.rawTable === other.rawTable
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -707,7 +710,7 @@ class InlineTableWidget extends WidgetType {
     wrapper.title = 'Click to edit Markdown table'
     wrapper.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return wrapper
@@ -717,18 +720,13 @@ class InlineTableWidget extends WidgetType {
 class InlineCodeBlockWidget extends WidgetType {
   constructor(
     private lang: string,
-    private code: string,
-    private targetPos: number
+    private code: string
   ) {
     super()
   }
 
   eq(other: InlineCodeBlockWidget): boolean {
-    return (
-      this.lang === other.lang &&
-      this.code === other.code &&
-      this.targetPos === other.targetPos
-    )
+    return this.lang === other.lang && this.code === other.code
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -750,7 +748,7 @@ class InlineCodeBlockWidget extends WidgetType {
     wrapper.title = 'Click to edit code block'
     wrapper.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return wrapper
@@ -760,9 +758,8 @@ class InlineCodeBlockWidget extends WidgetType {
 class InlineMermaidBlockWidget extends WidgetType {
   constructor(
     private code: string,
-    private targetPos: number,
-    private blockFrom: number,
-    private blockTo: number,
+    /** Length of the whole fenced block, from the opening ``` to the closing one. */
+    private blockLength: number,
     private onOpenVisualBuilder?: (
       currentCode: string,
       blockFrom: number,
@@ -775,9 +772,8 @@ class InlineMermaidBlockWidget extends WidgetType {
   eq(other: InlineMermaidBlockWidget): boolean {
     return (
       this.code === other.code &&
-      this.targetPos === other.targetPos &&
-      this.blockFrom === other.blockFrom &&
-      this.blockTo === other.blockTo
+      this.blockLength === other.blockLength &&
+      this.onOpenVisualBuilder === other.onOpenVisualBuilder
     )
   }
 
@@ -806,7 +802,8 @@ class InlineMermaidBlockWidget extends WidgetType {
       visualBtn.addEventListener('mousedown', (e) => {
         e.preventDefault()
         e.stopPropagation()
-        this.onOpenVisualBuilder?.(this.code, this.blockFrom, this.blockTo)
+        const blockFrom = widgetPos(view, e)
+        this.onOpenVisualBuilder?.(this.code, blockFrom, blockFrom + this.blockLength)
       })
       btnGroup.appendChild(visualBtn)
     }
@@ -882,7 +879,7 @@ class InlineMermaidBlockWidget extends WidgetType {
 
     body.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return wrapper
@@ -961,8 +958,7 @@ class InlineTransclusionWidget extends WidgetType {
     private alias: string,
     private excerptText: string,
     private resolvedTitle: string,
-    private onNavigate: (target: string, isWiki: boolean) => void,
-    private targetPos: number
+    private onNavigate: (target: string, isWiki: boolean) => void
   ) {
     super()
   }
@@ -971,8 +967,7 @@ class InlineTransclusionWidget extends WidgetType {
     return (
       this.rawTarget === other.rawTarget &&
       this.alias === other.alias &&
-      this.excerptText === other.excerptText &&
-      this.targetPos === other.targetPos
+      this.excerptText === other.excerptText
     )
   }
 
@@ -1003,7 +998,7 @@ class InlineTransclusionWidget extends WidgetType {
     editBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
       e.stopPropagation()
-      view.dispatch({ selection: { anchor: this.targetPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
 
@@ -1023,8 +1018,7 @@ class InlineTransclusionWidget extends WidgetType {
 class InlineCalloutHeaderWidget extends WidgetType {
   constructor(
     private readonly kind: string,
-    private readonly customTitle: string,
-    private readonly editPos: number
+    private readonly customTitle: string
   ) {
     super()
   }
@@ -1032,8 +1026,7 @@ class InlineCalloutHeaderWidget extends WidgetType {
   eq(other: InlineCalloutHeaderWidget): boolean {
     return (
       this.kind === other.kind &&
-      this.customTitle === other.customTitle &&
-      this.editPos === other.editPos
+      this.customTitle === other.customTitle
     )
   }
 
@@ -1053,7 +1046,7 @@ class InlineCalloutHeaderWidget extends WidgetType {
     span.textContent = this.customTitle ? `${badge} ${upper} — ${this.customTitle}` : `${badge} ${upper}`
     span.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.editPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return span
@@ -1063,8 +1056,7 @@ class InlineCalloutHeaderWidget extends WidgetType {
 class InlineDetailsBlockWidget extends WidgetType {
   constructor(
     private readonly summaryText: string,
-    private readonly bodyText: string,
-    private readonly editPos: number
+    private readonly bodyText: string
   ) {
     super()
   }
@@ -1072,8 +1064,7 @@ class InlineDetailsBlockWidget extends WidgetType {
   eq(other: InlineDetailsBlockWidget): boolean {
     return (
       this.summaryText === other.summaryText &&
-      this.bodyText === other.bodyText &&
-      this.editPos === other.editPos
+      this.bodyText === other.bodyText
     )
   }
 
@@ -1096,7 +1087,7 @@ class InlineDetailsBlockWidget extends WidgetType {
     editBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
       e.stopPropagation()
-      view.dispatch({ selection: { anchor: this.editPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
 
@@ -1115,15 +1106,13 @@ class InlineDetailsBlockWidget extends WidgetType {
 
 class InlineTocWidget extends WidgetType {
   constructor(
-    private readonly headings: Array<{ level: number; text: string; lineFrom: number }>,
-    private readonly editPos: number
+    private readonly headings: Array<{ level: number; text: string }>
   ) {
     super()
   }
 
   eq(other: InlineTocWidget): boolean {
     return (
-      this.editPos === other.editPos &&
       JSON.stringify(this.headings) === JSON.stringify(other.headings)
     )
   }
@@ -1147,7 +1136,7 @@ class InlineTocWidget extends WidgetType {
     editBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
       e.stopPropagation()
-      view.dispatch({ selection: { anchor: this.editPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
 
@@ -1165,7 +1154,7 @@ class InlineTocWidget extends WidgetType {
 
     const ul = document.createElement('ul')
     ul.className = 'space-y-1'
-    for (const h of this.headings) {
+    this.headings.forEach((h, index) => {
       const li = document.createElement('li')
       li.style.paddingLeft = `${Math.max(0, h.level - 1) * 12}px`
       const btn = document.createElement('button')
@@ -1175,27 +1164,25 @@ class InlineTocWidget extends WidgetType {
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault()
         e.stopPropagation()
+        const target = collectDocHeadings(view.state.doc)[index]
+        if (!target) return
         view.dispatch({
-          selection: { anchor: h.lineFrom },
-          effects: EditorView.scrollIntoView(h.lineFrom, { y: 'center' })
+          selection: { anchor: target.lineFrom },
+          effects: EditorView.scrollIntoView(target.lineFrom, { y: 'center' })
         })
         view.focus()
       })
       li.appendChild(btn)
       ul.appendChild(li)
-    }
+    })
     nav.appendChild(ul)
     return nav
   }
 }
 
 class InlineHorizontalRuleWidget extends WidgetType {
-  constructor(private readonly editPos: number) {
-    super()
-  }
-
-  eq(other: InlineHorizontalRuleWidget): boolean {
-    return this.editPos === other.editPos
+  eq(): boolean {
+    return true
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -1204,7 +1191,7 @@ class InlineHorizontalRuleWidget extends WidgetType {
     hr.setAttribute('data-testid', 'inline-hr-widget')
     hr.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      view.dispatch({ selection: { anchor: this.editPos } })
+      view.dispatch({ selection: { anchor: widgetPos(view, e) } })
       view.focus()
     })
     return hr
@@ -1225,10 +1212,66 @@ export interface LivePreviewOptions {
   onOpenImageLightbox?: (info: { src: string; caption: string; rawUrl: string }) => void
 }
 
-function buildLiveDecorations(
-  state: EditorView['state'],
+/** The document's headings (outside code fences), for the [[_TOC_]] widget. */
+function collectDocHeadings(doc: Text): Array<{ level: number; text: string; lineFrom: number }> {
+  const headings: Array<{ level: number; text: string; lineFrom: number }> = []
+  let inFence = false
+  for (let i = 1; i <= doc.lines; i++) {
+    const l = doc.line(i)
+    if (/^\s*```/.test(l.text)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const hm = l.text.match(/^(#{1,6})\s+(.+)$/)
+    if (hm) {
+      headings.push({
+        level: hm[1].length,
+        text: hm[2].replace(/[*_`~]/g, '').trim(),
+        lineFrom: l.from
+      })
+    }
+  }
+  return headings
+}
+
+/** First and last line touched by the main selection. */
+export function activeLineSpan(state: EditorState): [number, number] {
+  const sel = state.selection.main
+  return [state.doc.lineAt(sel.from).number, state.doc.lineAt(sel.to).number]
+}
+
+/**
+ * Whether the live-preview decorations must be rebuilt. Decorations only depend on the text, the
+ * visible part of the document and which lines the selection touches (the active lines show their
+ * Markdown source), so moving the cursor within a line costs nothing.
+ */
+export function shouldRebuildLiveDecorations(u: {
+  docChanged: boolean
+  viewportChanged: boolean
+  firstInteraction: boolean
+  prevActive: [number, number]
+  nextActive: [number, number]
+}): boolean {
+  return (
+    u.docChanged ||
+    u.viewportChanged ||
+    u.firstInteraction ||
+    u.prevActive[0] !== u.nextActive[0] ||
+    u.prevActive[1] !== u.nextActive[1]
+  )
+}
+
+/**
+ * Builds the Inline Rich decorations. With `ranges` (the editor's visible ranges) only lines in
+ * those ranges get decorations; lines above them are only scanned for the start and end of
+ * multi-line blocks (fences, math, tables…), and lines below them aren't read at all.
+ */
+export function buildLiveDecorations(
+  state: EditorState,
   opts: LivePreviewOptions,
-  hasInteracted = false
+  hasInteracted = false,
+  ranges?: ReadonlyArray<{ from: number; to: number }>
 ): DecorationSet {
   const decos: Array<{ from: number; to: number; value: Decoration }> = []
   const doc = state.doc
@@ -1239,33 +1282,25 @@ function buildLiveDecorations(
   const isRangeActive = (startLine: number, endLine: number) =>
     hasInteracted && activeStartLine <= endLine && activeEndLine >= startLine
 
-  // Pre-collect document headings so [[_TOC_]] can render an interactive Table of Contents widget
-  const docHeadings: Array<{ level: number; text: string; lineFrom: number }> = []
-  if (opts.inlineRichMode) {
-    let inFence = false
-    for (let i = 1; i <= doc.lines; i++) {
-      const l = doc.line(i)
-      if (/^\s*```/.test(l.text)) {
-        inFence = !inFence
-        continue
-      }
-      if (inFence) continue
-      const hm = l.text.match(/^(#{1,6})\s+(.+)$/)
-      if (hm) {
-        docHeadings.push({
-          level: hm[1].length,
-          text: hm[2].replace(/[*_`~]/g, '').trim(),
-          lineFrom: l.from
-        })
-      }
-    }
-  }
+  const visibleLineSpans = ranges?.map(
+    (r) => [doc.lineAt(r.from).number, doc.lineAt(r.to).number] as const
+  )
+  const lastLineToScan = visibleLineSpans
+    ? Math.max(0, ...visibleLineSpans.map(([, end]) => end))
+    : doc.lines
+  const inView = (startLine: number, endLine: number) =>
+    !visibleLineSpans ||
+    visibleLineSpans.some(([from, to]) => startLine <= to && endLine >= from)
+
+  // Headings for a [[_TOC_]] widget, collected only when one is visible.
+  let docHeadings: Array<{ level: number; text: string; lineFrom: number }> | null = null
+  const getDocHeadings = () => (docHeadings ??= collectDocHeadings(doc))
 
   let conflictHunkIndex = 0
   let conflictSection: 'none' | 'current' | 'incoming' = 'none'
 
   let lineNum = 1
-  while (lineNum <= doc.lines) {
+  while (lineNum <= lastLineToScan) {
     const line = doc.line(lineNum)
     const text = line.text
 
@@ -1379,7 +1414,7 @@ function buildLiveDecorations(
         endL++
       }
       if (endL <= doc.lines) {
-        if (!isRangeActive(startL, endL)) {
+        if (!isRangeActive(startL, endL) && inView(startL, endL)) {
           const firstLine = doc.line(startL)
           const url = props.url || 'https://example.com'
           let domain = props.domain || ''
@@ -1399,7 +1434,6 @@ function buildLiveDecorations(
                 url,
                 domain,
                 props.description || '',
-                firstLine.from,
                 opts.onNavigateLink
               )
             })
@@ -1438,7 +1472,7 @@ function buildLiveDecorations(
         endL++
       }
       if (endL <= doc.lines) {
-        if (!isRangeActive(startL, endL)) {
+        if (!isRangeActive(startL, endL) && inView(startL, endL)) {
           const firstLine = doc.line(startL)
           decos.push({
             from: firstLine.from,
@@ -1446,8 +1480,7 @@ function buildLiveDecorations(
             value: Decoration.replace({
               widget: new InlineDetailsBlockWidget(
                 summaryText,
-                bodyLines.join('\n').trim(),
-                firstLine.from
+                bodyLines.join('\n').trim()
               )
             })
           })
@@ -1482,7 +1515,7 @@ function buildLiveDecorations(
         endL++
       }
       if (endL <= doc.lines) {
-        if (!isRangeActive(startL, endL)) {
+        if (!isRangeActive(startL, endL) && inView(startL, endL)) {
           const innerCode = innerLines.join('\n')
           const firstLine = doc.line(startL)
           const lastLine = doc.line(endL)
@@ -1490,12 +1523,10 @@ function buildLiveDecorations(
             lang === 'mermaid' && fenceTicks.length === 3
               ? new InlineMermaidBlockWidget(
                   innerCode,
-                  firstLine.from,
-                  firstLine.from,
-                  lastLine.to,
+                  lastLine.to - firstLine.from,
                   opts.onOpenMermaidBuilder
                 )
-              : new InlineCodeBlockWidget(lang, innerCode, firstLine.from)
+              : new InlineCodeBlockWidget(lang, innerCode)
           decos.push({
             from: firstLine.from,
             to: firstLine.to,
@@ -1528,13 +1559,13 @@ function buildLiveDecorations(
         endL++
       }
       if (endL <= doc.lines) {
-        if (!isRangeActive(startL, endL)) {
+        if (!isRangeActive(startL, endL) && inView(startL, endL)) {
           const firstLine = doc.line(startL)
           decos.push({
             from: firstLine.from,
             to: firstLine.to,
             value: Decoration.replace({
-              widget: new InlineMathWidget(latexLines.join('\n'), true, firstLine.from)
+              widget: new InlineMathWidget(latexLines.join('\n'), true)
             })
           })
           for (let k = startL + 1; k <= endL; k++) {
@@ -1572,13 +1603,13 @@ function buildLiveDecorations(
         endL++
       }
       const lastTableLine = endL - 1
-      if (!isRangeActive(startL, lastTableLine)) {
+      if (!isRangeActive(startL, lastTableLine) && inView(startL, lastTableLine)) {
         const firstLine = doc.line(startL)
         decos.push({
           from: firstLine.from,
           to: firstLine.to,
           value: Decoration.replace({
-            widget: new InlineTableWidget(tableLines.join('\n'), firstLine.from)
+            widget: new InlineTableWidget(tableLines.join('\n'))
           })
         })
         for (let k = startL + 1; k <= lastTableLine; k++) {
@@ -1597,6 +1628,12 @@ function buildLiveDecorations(
       continue
     }
 
+    // Single-line decorations only for visible lines.
+    if (!inView(lineNum, lineNum)) {
+      lineNum++
+      continue
+    }
+
     const isActiveLine = isRangeActive(lineNum, lineNum)
 
     // 5b. Standalone Table of Contents token ([[_TOC_]] or [TOC])
@@ -1606,7 +1643,7 @@ function buildLiveDecorations(
           from: line.from,
           to: line.to,
           value: Decoration.replace({
-            widget: new InlineTocWidget(docHeadings, line.from)
+            widget: new InlineTocWidget(getDocHeadings().map(({ level, text }) => ({ level, text })))
           })
         })
       }
@@ -1621,7 +1658,7 @@ function buildLiveDecorations(
           from: line.from,
           to: line.to,
           value: Decoration.replace({
-            widget: new InlineHorizontalRuleWidget(line.from)
+            widget: new InlineHorizontalRuleWidget()
           })
         })
       }
@@ -1662,7 +1699,7 @@ function buildLiveDecorations(
           from: line.from,
           to: line.to,
           value: Decoration.replace({
-            widget: new InlineCalloutHeaderWidget(kind, customTitle, line.from)
+            widget: new InlineCalloutHeaderWidget(kind, customTitle)
           })
         })
       }
@@ -1700,7 +1737,7 @@ function buildLiveDecorations(
         from: bracketStart,
         to: bracketStart + 3,
         value: Decoration.replace({
-          widget: new TaskCheckboxWidget(isChecked, bracketStart)
+          widget: new TaskCheckboxWidget(isChecked)
         })
       })
     }
@@ -1753,8 +1790,7 @@ function buildLiveDecorations(
               rawUrl,
               opts.rootId,
               isExcalidraw,
-              start,
-              end,
+              end - start,
               opts.onOpenExcalidraw,
               opts.onOpenImageLightbox
             )
@@ -1774,7 +1810,7 @@ function buildLiveDecorations(
           from: start,
           to: end,
           value: Decoration.replace({
-            widget: new InlineFootnoteRefWidget(fnId, start)
+            widget: new InlineFootnoteRefWidget(fnId)
           })
         })
       }
@@ -1828,8 +1864,7 @@ function buildLiveDecorations(
                 alias,
                 excerpt.slice(0, 600),
                 resolvedTitle,
-                opts.onNavigateLink,
-                start
+                opts.onNavigateLink
               )
             })
           })
@@ -1887,7 +1922,7 @@ function buildLiveDecorations(
           from: start,
           to: end,
           value: Decoration.replace({
-            widget: new InlineMathWidget(mathMatch[1], false, start)
+            widget: new InlineMathWidget(mathMatch[1], false)
           })
         })
       }
@@ -2111,7 +2146,7 @@ function buildLiveDecorations(
             from: start,
             to: end,
             value: Decoration.replace({
-              widget: new InlineUntitledIconWidget(iconName, svgHtml, start)
+              widget: new InlineUntitledIconWidget(iconName, svgHtml)
             })
           })
         }
@@ -2125,20 +2160,46 @@ function buildLiveDecorations(
 }
 
 export function createLivePreviewExtension(opts: LivePreviewOptions) {
-  const field = StateField.define<DecorationSet>({
-    create(state) {
-      return buildLiveDecorations(state, opts, false)
-    },
-    update(deco, tr) {
-      if (tr.docChanged || tr.selection) {
-        return buildLiveDecorations(tr.state, opts, true)
-      }
-      return deco
-    },
-    provide: (f) => EditorView.decorations.from(f)
-  })
+  // A view plugin (not a state field) so decorations are built for the visible ranges only, and
+  // rebuilt only when the text, the viewport or the active lines change.
+  const plugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet
+      private hasInteracted = false
+      private activeLines: [number, number]
 
-  return [field]
+      constructor(view: EditorView) {
+        this.activeLines = activeLineSpan(view.state)
+        this.decorations = buildLiveDecorations(view.state, opts, false, view.visibleRanges)
+      }
+
+      update(update: ViewUpdate) {
+        const firstInteraction =
+          !this.hasInteracted && (update.docChanged || update.selectionSet)
+        const nextActive = activeLineSpan(update.state)
+        const rebuild = shouldRebuildLiveDecorations({
+          docChanged: update.docChanged,
+          viewportChanged: update.viewportChanged,
+          firstInteraction,
+          prevActive: this.activeLines,
+          nextActive
+        })
+        if (firstInteraction) this.hasInteracted = true
+        this.activeLines = nextActive
+        if (rebuild) {
+          this.decorations = buildLiveDecorations(
+            update.state,
+            opts,
+            this.hasInteracted,
+            update.view.visibleRanges
+          )
+        }
+      }
+    },
+    { decorations: (plugin) => plugin.decorations }
+  )
+
+  return [plugin]
 }
 
 export type MarkdownFormatCommand =
