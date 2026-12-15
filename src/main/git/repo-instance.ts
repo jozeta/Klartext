@@ -204,15 +204,16 @@ export class GitRepoInstance {
   }
 
   /**
-   * True when git's work tree (which `core.worktree` sets) is this root or a folder containing it,
-   * as git itself sets up for submodules. A `core.worktree` pointing anywhere else is refused.
+   * True when git's work tree (which `core.worktree` sets) is exactly this root, as git itself sets
+   * up for a submodule. A `core.worktree` pointing anywhere else is refused.
    */
   private async worktreeContainsRoot(): Promise<boolean> {
     try {
       const top = fs.realpathSync((await this.git.raw(['rev-parse', '--show-toplevel'])).trim())
       const root = fs.realpathSync(this.rootPath)
-      const rel = path.relative(top, root)
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+      // Exact match only: a work tree above the root would let a crafted repository make git
+      // read folders outside it (a subfolder inside a submodule therefore has no git).
+      return path.relative(top, root) === ''
     } catch {
       return false
     }

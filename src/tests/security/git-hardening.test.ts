@@ -377,6 +377,14 @@ describe('Git hardening: submodules', () => {
     expect(status.state).toBe('Modified')
   })
 
+  it('refuses core.worktree pointing at a folder above the root', async () => {
+    const repo = path.join(tmp, 'repo')
+    makeRepo(repo)
+    git(repo, 'config', 'core.worktree', tmp)
+    const status = await new GitRepoInstance('r1', 'Repo', repo).getStatus()
+    expect(status.errorMessage).toMatch(/Git disabled.*core\.worktree/)
+  })
+
   it('still refuses core.worktree pointing at another folder', async () => {
     const repo = path.join(tmp, 'repo')
     makeRepo(repo)
