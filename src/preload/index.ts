@@ -75,7 +75,7 @@ export const klartextApi = {
     rootId: string,
     oldRelativePath: string,
     newRelativePath: string
-  ): Promise<{ ok: boolean; newRelativePath: string }> =>
+  ): Promise<{ ok: boolean; newRelativePath: string; updatedMarkdown: string }> =>
     ipcRenderer.invoke(IPC_CHANNELS.DOC_RENAME, { rootId, oldRelativePath, newRelativePath }),
   getSystemEnvInfo: (): Promise<{
     userName: string

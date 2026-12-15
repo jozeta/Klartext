@@ -54,7 +54,6 @@ import {
   type RenderedMarkdownResult
 } from '../../../shared/markdown/pipeline'
 import {
-  detectMarkdownTableAtPosition,
   extractHeadingSectionFromMarkdown,
   manipulateMarkdownTable,
   resolveTransclusionsInMarkdown,
@@ -78,6 +77,9 @@ import {
 import { MermaidDiagramWidget, VisualMermaidBuilderModal } from '../diagrams/DiagramWidgets'
 import { resolveDropInsertion } from './drop-position'
 import { computeFloatingToolbarPosition, type Box } from './floating-toolbar-position'
+import { contentChangeListener, externalSyncTransaction } from './editor-sync'
+import { toLf } from './line-endings'
+import { detectTableAtCursor } from './table-at-cursor'
 import {
   convertMarkdownToSlack,
   convertMarkdownToJira,
@@ -342,7 +344,7 @@ export const MarkdownEditorWorkspace: React.FC<{
 }> = ({
   rootId,
   relativePath,
-  content,
+  content: rawContent,
   editMode,
   theme,
   floatingToolbarEnabled,
@@ -372,6 +374,13 @@ export const MarkdownEditorWorkspace: React.FC<{
   onChangeSpellcheckLanguage,
   onAddWordToDictionary
 }) => {
+  // The editor always works with "\n" line endings; App converts edits back to the file's own
+  // line ending (see line-endings.ts), so opening a CRLF file doesn't rewrite it.
+  const content = useMemo(() => toLf(rawContent), [rawContent])
+  const onChangeContentRef = useRef(onChangeContent)
+  onChangeContentRef.current = onChangeContent
+  const onPasteOrDropAssetRef = useRef(onPasteOrDropAsset)
+  onPasteOrDropAssetRef.current = onPasteOrDropAsset
   const isAiReady = Boolean(aiEnabled && aiModelConfigured)
   const editorContainerRef = useRef<HTMLDivElement | null>(null)
   const editorScrollWrapperRef = useRef<HTMLDivElement | null>(null)
@@ -1820,16 +1829,15 @@ export const MarkdownEditorWorkspace: React.FC<{
             setLightboxImage({ src, caption })
           }
         }),
+        // Edits made in the editor (not external syncs) go to the current onChangeContent prop.
+        contentChangeListener(() => onChangeContentRef.current),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            const nextStr = update.state.doc.toString()
-            latestContentRef.current = nextStr
-            onChangeContent(nextStr)
+            latestContentRef.current = update.state.doc.toString()
           }
 
           if (update.selectionSet || update.docChanged) {
             const sel = update.state.selection.main
-            const docStr = update.state.doc.toString()
 
             // 1.2 Keep block drag handle (`⋮⋮`) aligned with the active cursor block
             try {
@@ -1852,7 +1860,7 @@ export const MarkdownEditorWorkspace: React.FC<{
             }
 
             // 2.2 Detect if cursor is inside a Markdown GFM table
-            const detectedTable = detectMarkdownTableAtPosition(docStr, sel.head)
+            const detectedTable = detectTableAtCursor(update.state.doc, sel.head)
             setActiveTableInfo(detectedTable)
 
             // 2.1 Detect `/` Slash Command trigger at start of line or after whitespace
@@ -1941,7 +1949,7 @@ export const MarkdownEditorWorkspace: React.FC<{
                     reader.onload = async () => {
                       const base64 = String(reader.result).split(',')[1] || ''
                       const ext = item.type.split('/')[1] || 'png'
-                      const mdLink = await onPasteOrDropAsset(
+                      const mdLink = await onPasteOrDropAssetRef.current(
                         `pasted-${Date.now()}.${ext}`,
                         item.type,
                         base64
@@ -2099,7 +2107,7 @@ export const MarkdownEditorWorkspace: React.FC<{
               const reader = new FileReader()
               reader.onload = async () => {
                 const base64 = String(reader.result).split(',')[1] || ''
-                const mdLink = await onPasteOrDropAsset(
+                const mdLink = await onPasteOrDropAssetRef.current(
                   file.name,
                   file.type || 'image/png',
                   base64
@@ -2173,16 +2181,12 @@ export const MarkdownEditorWorkspace: React.FC<{
 
   // Synchronize external content updates into CodeMirror
   useEffect(() => {
+    // Marked as an external sync: it is not reported back as an edit, so it never makes the tab
+    // dirty or schedules an autosave by itself.
     const view = viewRef.current
     if (!view) return
-    const currentInEditor = view.state.doc.toString()
-    if (content !== currentInEditor) {
-      const cursor = Math.min(view.state.selection.main.head, content.length)
-      view.dispatch({
-        changes: { from: 0, to: currentInEditor.length, insert: content },
-        selection: { anchor: cursor }
-      })
-    }
+    const sync = externalSyncTransaction(view.state, content)
+    if (sync) view.dispatch(sync)
   }, [content])
 
   const executeFormat = (
