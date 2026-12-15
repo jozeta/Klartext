@@ -154,12 +154,20 @@ export class GitRepoInstance {
       // example an old git without --show-scope), fall back to the local file alone, and refuse
       // git when even that can't be read. Only a folder that isn't a repository is skipped.
       try {
+        const prefix = (scope: string, text: string) =>
+          text
+            .split('\n')
+            .filter((line) => line.length > 0)
+            .map((line) => `${scope}\t${line}`)
         const local = await this.git.raw(['config', '--local', '--list', '--no-includes'])
-        listing = local
-          .split('\n')
-          .filter((line) => line.length > 0)
-          .map((line) => `local\t${line}`)
-          .join('\n')
+        let worktree = ''
+        try {
+          // Without extensions.worktreeConfig this repeats the local file, which is harmless.
+          worktree = await this.git.raw(['config', '--worktree', '--list', '--no-includes'])
+        } catch {
+          if (/^extensions\.worktreeconfig=(true|yes|on|1)$/im.test(local)) throw new Error('worktree config unreadable')
+        }
+        listing = [...prefix('local', local), ...prefix('worktree', worktree)].join('\n')
       } catch {
         const isRepo = await this.git
           .raw(['rev-parse', '--git-dir'])

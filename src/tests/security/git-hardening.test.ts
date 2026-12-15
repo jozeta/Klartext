@@ -108,6 +108,21 @@ describe('Git hardening: repository-controlled config cannot run commands', () =
     expect(fs.existsSync(marker)).toBe(false)
   })
 
+  it('fallback also reads the per-worktree config file', async () => {
+    git(repo, 'config', 'extensions.worktreeConfig', 'true')
+    git(repo, 'config', '--worktree', 'core.fsmonitor', script)
+    fs.writeFileSync(path.join(repo, 'notes.md'), '# Changed\n')
+    const instance = new GitRepoInstance('r1', 'Repo', repo)
+    const inner = (instance as unknown as { git: { raw: (args: string[]) => Promise<string> } }).git
+    const realRaw = inner.raw.bind(inner)
+    inner.raw = (args: string[]) =>
+      args.includes('--show-scope') ? Promise.reject(new Error('unknown option')) : realRaw(args)
+    const status = await instance.getStatus()
+    expect(status.state).toBe('Error')
+    expect(status.errorMessage).toMatch(/core\.fsmonitor/)
+    expect(fs.existsSync(marker)).toBe(false)
+  })
+
   it('still works for a repo with only ordinary local settings', async () => {
     git(repo, 'config', 'remote.origin.url', 'https://github.com/example/repo.git')
     git(repo, 'config', 'core.autocrlf', 'false')
