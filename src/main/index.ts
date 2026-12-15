@@ -107,6 +107,8 @@ function createWindow(
           isMaximized,
           isFullScreen
         }
+      }).catch((err) => {
+        console.warn('Could not save the window position:', err?.message ?? err)
       })
     } catch {
       // Ignore if window state is unavailable during shutdown

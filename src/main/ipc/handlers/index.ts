@@ -1005,6 +1005,12 @@ export function registerAllIpcHandlers(
 
     const currentVersion = APP_METADATA.version.replace(/^v/i, '')
     const checkedAt = Date.now()
+    // Saving the check time is best effort: a failed settings write must not fail the check or
+    // surface as an unhandled rejection.
+    const recordCheckTime = () =>
+      settingsService.updateSettings({ lastUpdateCheckAt: checkedAt }).catch((err) => {
+        console.warn('Could not save the update check time:', err?.message ?? err)
+      })
     const targetUrl =
       parsedInput?.feedUrl ||
       process.env.KLARTEXT_UPDATE_FEED_URL ||
@@ -1023,7 +1029,7 @@ export function registerAllIpcHandlers(
       clearTimeout(timer)
 
       if (!response.ok) {
-        settingsService.updateSettings({ lastUpdateCheckAt: checkedAt })
+        await recordCheckTime()
         return {
           ok: true,
           currentVersion,
@@ -1055,7 +1061,7 @@ export function registerAllIpcHandlers(
           )
         : undefined
 
-      settingsService.updateSettings({ lastUpdateCheckAt: checkedAt })
+      await recordCheckTime()
 
       return {
         ok: true,
@@ -1069,7 +1075,7 @@ export function registerAllIpcHandlers(
         checkedAt
       }
     } catch (err: any) {
-      settingsService.updateSettings({ lastUpdateCheckAt: checkedAt })
+      await recordCheckTime()
       return {
         ok: true,
         currentVersion,
