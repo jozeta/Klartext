@@ -73,6 +73,19 @@ import type {
   GlobalTaskItem,
   UnlinkedMentionItem
 } from '../../../shared/markdown/knowledge-features'
+import {
+  abortMergeConfirmation,
+  applySyncResults,
+  countFilesInFolder,
+  createLatestRequestGuard,
+  deleteConfirmation,
+  errorMessageOf,
+  moveTargetRoots,
+  pickFreeCopyName,
+  runReportingErrors,
+  type ConfirmationText
+} from './sidebar-file-ops'
+import { SidebarConfirmDialog } from './SidebarConfirmDialog'
 
 export type LeftSidebarTab =
   | 'explorer'
@@ -289,16 +302,17 @@ export const MultiRootSidebar: React.FC<{
     sourceRootId: string,
     sourceRelativePath: string,
     targetRootId: string
-  ) => void
-  onSyncAllRepos: () => void
-  onRefreshGit: () => void
-  onCommitRepo: (rootId: string, message: string) => void
+  ) => Promise<void> | void
+  /** Unused: the sidebar runs the sync itself so it can show each repository's result. */
+  onSyncAllRepos?: () => Promise<void> | void
+  onRefreshGit: () => Promise<void> | void
+  onCommitRepo: (rootId: string, message: string) => Promise<void> | void
   onResolveConflictFromGitPanel: (
     rootId: string,
     relativePath: string,
     resolution: 'current' | 'incoming' | 'both'
-  ) => void
-  onAbortMergeRepo: (rootId: string) => void
+  ) => Promise<void> | void
+  onAbortMergeRepo: (rootId: string) => Promise<void> | void
   dynamicWorkspaces?: DynamicWorkspaceDef[]
   dynamicCandidateDocuments?: DynamicCandidateDocument[]
   onOpenAddDynamicFolder?: (workspace: DynamicWorkspaceDef) => void
@@ -352,7 +366,7 @@ export const MultiRootSidebar: React.FC<{
   onDeleteFileInRoot,
   onRenameFileInRoot,
   onMoveFileCrossRoot,
-  onSyncAllRepos,
+  onSyncAllRepos: _onSyncAllRepos,
   onRefreshGit,
   onCommitRepo,
   onResolveConflictFromGitPanel,
@@ -512,15 +526,145 @@ export const MultiRootSidebar: React.FC<{
   const [checkedReplaceFiles, setCheckedReplaceFiles] = useState<Record<string, boolean>>({})
   const [replaceSummary, setReplaceSummary] = useState<string>('')
   const [replaceError, setReplaceError] = useState<string>('')
+  const [replaceBusy, setReplaceBusy] = useState(false)
+  // A ref as well as state: a double-click fires twice before React re-renders.
+  const replaceBusyRef = useRef(false)
+  const [searchStatus, setSearchStatus] = useState<'idle' | 'loading' | 'done' | 'error'>('idle')
+  const [searchError, setSearchError] = useState('')
+  // Only the newest search may show its results: an older, slower one must not overwrite them.
+  const searchRequestGuardRef = useRef(createLatestRequestGuard())
 
   // Git commit messages per root
   const [commitMessages, setCommitMessages] = useState<Record<string, string>>({})
+  const [commitBusy, setCommitBusy] = useState<Record<string, boolean>>({})
+  // Errors from the last sync, per repository, shown on its card until it syncs cleanly.
+  const [syncErrors, setSyncErrors] = useState<Record<string, string>>({})
+  // Errors from commit / abort merge / resolve conflict, per repository.
+  const [repoActionErrors, setRepoActionErrors] = useState<Record<string, string>>({})
+  const [syncBusy, setSyncBusy] = useState(false)
+  // Git actions in progress ('sync', 'commit:<rootId>'). A ref, not state: a double-click fires
+  // twice before React re-renders the disabled button.
+  const gitBusyRef = useRef(new Set<string>())
+
+  // A failed file action (rename, move, create, paste, delete), shown at the top of the sidebar.
+  const [sidebarError, setSidebarError] = useState('')
+  const [confirmRequest, setConfirmRequest] = useState<
+    (ConfirmationText & { run: () => Promise<void> }) | null
+  >(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  // "Move to another root" picker for a document.
+  const [moveMenu, setMoveMenu] = useState<{
+    rootId: string
+    relativePath: string
+    name: string
+    x: number
+    y: number
+  } | null>(null)
+
+  const setRepoActionError = (rootId: string, message: string) =>
+    setRepoActionErrors((p) => {
+      const next = { ...p }
+      if (message) next[rootId] = message
+      else delete next[rootId]
+      return next
+    })
+
+  // Runs the sync here (not through App) so each repository's result, including its error, can be
+  // shown on its card.
+  const handleSyncAllRepos = async () => {
+    if (gitBusyRef.current.has('sync')) return
+    gitBusyRef.current.add('sync')
+    setSyncBusy(true)
+    try {
+      const results = await window.klartext.gitSyncAll()
+      setSyncErrors((prev) => applySyncResults(prev, results))
+    } catch (err) {
+      setSidebarError(
+        `Sync failed: ${errorMessageOf(err)}. Check your network connection and try again.`
+      )
+    } finally {
+      try {
+        await onRefreshGit()
+      } catch {
+        // The statuses refresh again on the next file change.
+      }
+      gitBusyRef.current.delete('sync')
+      setSyncBusy(false)
+    }
+  }
+
+  const handleCommitRepo = async (rootId: string, repoName: string) => {
+    const msg = commitMessages[rootId]?.trim()
+    const busyKey = `commit:${rootId}`
+    if (!msg || gitBusyRef.current.has(busyKey)) return
+    gitBusyRef.current.add(busyKey)
+    setCommitBusy((p) => ({ ...p, [rootId]: true }))
+    setRepoActionError(rootId, '')
+    const committed = await runReportingErrors(
+      () => onCommitRepo(rootId, msg),
+      {
+        what: `Commit in ${repoName} failed`,
+        hint: 'Your message is kept; fix the problem and press Commit again.'
+      },
+      (message) => setRepoActionError(rootId, message)
+    )
+    // Clear the message only once the commit has really been made.
+    if (committed) setCommitMessages((p) => ({ ...p, [rootId]: '' }))
+    gitBusyRef.current.delete(busyKey)
+    setCommitBusy((p) => ({ ...p, [rootId]: false }))
+  }
+
+  const handleResolveConflict = async (
+    rootId: string,
+    repoName: string,
+    relativePath: string,
+    resolution: 'current' | 'incoming' | 'both'
+  ) => {
+    setRepoActionError(rootId, '')
+    await runReportingErrors(
+      () => onResolveConflictFromGitPanel(rootId, relativePath, resolution),
+      {
+        what: `Could not resolve the conflict in ${relativePath} (${repoName})`,
+        hint: 'Open the file and resolve it in the editor instead.'
+      },
+      (message) => setRepoActionError(rootId, message)
+    )
+  }
+
+  const requestAbortMerge = (rootId: string, repoName: string) => {
+    setConfirmRequest({
+      ...abortMergeConfirmation(repoName),
+      run: async () => {
+        setRepoActionError(rootId, '')
+        await runReportingErrors(
+          () => onAbortMergeRepo(rootId),
+          {
+            what: `Could not abort the merge in ${repoName}`,
+            hint: 'Refresh the status and try again.'
+          },
+          (message) => setRepoActionError(rootId, message)
+        )
+      }
+    })
+  }
+
+  const runConfirmedAction = async () => {
+    if (!confirmRequest) return
+    setConfirmBusy(true)
+    try {
+      await confirmRequest.run()
+    } finally {
+      setConfirmBusy(false)
+      setConfirmRequest(null)
+    }
+  }
 
   useEffect(() => {
     const closeMenu = () => {
       setFileContextMenu(null)
       setShowContextTemplatesSubmenu(false)
       setShowContextFolderIconsSubmenu(false)
+      setMoveMenu(null)
     }
     window.addEventListener('click', closeMenu)
     return () => window.removeEventListener('click', closeMenu)
@@ -550,14 +694,30 @@ export const MultiRootSidebar: React.FC<{
   }, [renamingItem?.rootId, renamingItem?.relativePath, renamingItem?.isDirectory])
 
   const runSearchQuery = async (q: string, rootScope: string) => {
+    const requestId = searchRequestGuardRef.current.next()
     if (!q.trim()) {
       setSearchResults([])
+      setSearchStatus('idle')
+      setSearchError('')
       return
     }
-    const res = await window.klartext.searchWorkspace({
-      query: q,
-      rootIds: rootScope === 'ALL' ? undefined : [rootScope]
-    })
+    setSearchStatus('loading')
+    let res: SearchFileResult[]
+    try {
+      res = await window.klartext.searchWorkspace({
+        query: q,
+        rootIds: rootScope === 'ALL' ? undefined : [rootScope]
+      })
+    } catch (err) {
+      if (!searchRequestGuardRef.current.isCurrent(requestId)) return
+      setSearchResults([])
+      setSearchStatus('error')
+      setSearchError(`Search failed: ${errorMessageOf(err)}. Try again or change the search text.`)
+      return
+    }
+    if (!searchRequestGuardRef.current.isCurrent(requestId)) return
+    setSearchError('')
+    setSearchStatus('done')
     setSearchResults(res)
     const initialChecks: Record<string, boolean> = {}
     for (const item of res) {
@@ -569,7 +729,7 @@ export const MultiRootSidebar: React.FC<{
   // Live instant search-as-you-type whenever searchQuery or selectedSearchRoot changes
   useEffect(() => {
     const timer = setTimeout(() => {
-      runSearchQuery(searchQuery, selectedSearchRoot)
+      void runSearchQuery(searchQuery, selectedSearchRoot)
     }, 60)
     return () => clearTimeout(timer)
   }, [searchQuery, selectedSearchRoot])
@@ -578,8 +738,10 @@ export const MultiRootSidebar: React.FC<{
     const confirmedFiles = searchResults
       .filter((r) => checkedReplaceFiles[`${r.rootId}::${r.relativePath}`])
       .map((r) => ({ rootId: r.rootId, relativePath: r.relativePath }))
-    if (confirmedFiles.length === 0) return
+    if (confirmedFiles.length === 0 || replaceBusyRef.current) return
 
+    replaceBusyRef.current = true
+    setReplaceBusy(true)
     try {
       const res = await window.klartext.replaceInWorkspace({
         search: {
@@ -596,9 +758,16 @@ export const MultiRootSidebar: React.FC<{
     } catch (err) {
       // Files before the failing one may already have been replaced, so refresh results either way.
       setReplaceSummary('')
-      setReplaceError(`Replace failed: ${err instanceof Error ? err.message : String(err)}`)
+      setReplaceError(
+        `Replace failed: ${errorMessageOf(err)}. Some files may already be changed; check the results below.`
+      )
     }
-    await runSearchQuery(searchQuery, selectedSearchRoot)
+    try {
+      await runSearchQuery(searchQuery, selectedSearchRoot)
+    } finally {
+      replaceBusyRef.current = false
+      setReplaceBusy(false)
+    }
   }
 
   const commitInlineRename = async () => {
@@ -615,9 +784,15 @@ export const MultiRootSidebar: React.FC<{
       const newRelPath =
         dirParts.length > 0 ? `${dirParts.join('/')}/${sanitizedFolder}` : sanitizedFolder
       if (newRelPath === relativePath) return
-      if (onRenameFileInRoot) {
-        await onRenameFileInRoot(rootId, relativePath, newRelPath)
-      }
+      const renamed = await runReportingErrors(
+        () => onRenameFileInRoot?.(rootId, relativePath, newRelPath),
+        {
+          what: `Could not rename folder "${relativePath.split('/').pop()}" to "${sanitizedFolder}"`,
+          hint: 'Choose another name, or check that the folder is not in use.'
+        },
+        setSidebarError
+      )
+      if (!renamed) return
       if (selectedFolder?.rootId === rootId && selectedFolder.relativePath === relativePath) {
         setSelectedFolder({ rootId, relativePath: newRelPath })
       }
@@ -632,9 +807,14 @@ export const MultiRootSidebar: React.FC<{
       onOpenDocument(rootId, relativePath)
       return
     }
-    if (onRenameFileInRoot) {
-      await onRenameFileInRoot(rootId, relativePath, newRelPath)
-    }
+    await runReportingErrors(
+      () => onRenameFileInRoot?.(rootId, relativePath, newRelPath),
+      {
+        what: `Could not rename "${relativePath.split('/').pop()}" to "${finalFileName}"`,
+        hint: 'Choose another name, or check that the file is not open in another app.'
+      },
+      setSidebarError
+    )
   }
 
   const handleCreateUntitledFile = async (rootId: string, explicitParentDir?: string) => {
@@ -654,7 +834,15 @@ export const MultiRootSidebar: React.FC<{
       counter++
     }
     const candidateRel = parentDir ? `${parentDir}/${candidateName}` : candidateName
-    await onCreateFileInRoot(rootId, candidateRel)
+    const created = await runReportingErrors(
+      () => onCreateFileInRoot(rootId, candidateRel),
+      {
+        what: `Could not create "${candidateName}"`,
+        hint: 'Check that the folder still exists and is writable, then try again.'
+      },
+      setSidebarError
+    )
+    if (!created) return
     setCollapsedRoots((p) => ({ ...p, [rootId]: false }))
     if (parentDir) {
       setCollapsedDirs((p) => ({ ...p, [`${rootId}/${parentDir}`]: false }))
@@ -684,11 +872,18 @@ export const MultiRootSidebar: React.FC<{
       counter++
     }
     const newFolderRel = parentDir ? `${parentDir}/${folderName}` : folderName
-    if (onCreateFolderInRoot) {
-      await onCreateFolderInRoot(rootId, newFolderRel)
-    } else {
-      await window.klartext.createDirectory(rootId, newFolderRel)
-    }
+    const created = await runReportingErrors(
+      () =>
+        onCreateFolderInRoot
+          ? onCreateFolderInRoot(rootId, newFolderRel)
+          : window.klartext.createDirectory(rootId, newFolderRel),
+      {
+        what: `Could not create folder "${folderName}"`,
+        hint: 'Check that the parent folder still exists and is writable, then try again.'
+      },
+      setSidebarError
+    )
+    if (!created) return
     setCollapsedRoots((p) => ({ ...p, [rootId]: false }))
     if (parentDir) {
       setCollapsedDirs((p) => ({ ...p, [`${rootId}/${parentDir}`]: false }))
@@ -704,26 +899,41 @@ export const MultiRootSidebar: React.FC<{
 
   const handlePasteCopiedFile = async (targetRootId: string, targetDir = '') => {
     if (!copiedFileClipboard) return
-    try {
-      const sourceDoc = await window.klartext.readDocument(
-        copiedFileClipboard.rootId,
-        copiedFileClipboard.relativePath
-      )
-      const dotIdx = copiedFileClipboard.name.lastIndexOf('.')
-      const base =
-        dotIdx > 0 ? copiedFileClipboard.name.slice(0, dotIdx) : copiedFileClipboard.name
-      const ext = dotIdx > 0 ? copiedFileClipboard.name.slice(dotIdx) : '.md'
-      const pastedName = `${base}-copy${ext}`
-      const pastedRelPath = targetDir ? `${targetDir}/${pastedName}` : pastedName
-      await onCreateFileInRoot(targetRootId, pastedRelPath)
-      await window.klartext.writeDocument(targetRootId, pastedRelPath, sourceDoc.content)
-      onOpenDocument(targetRootId, pastedRelPath)
-    } catch {
-      // Ignore if binary or unreadable
-    }
+    const source = copiedFileClipboard
+    const existingNames = findNodesInDir(treesByRoot[targetRootId] || [], targetDir).map(
+      (n) => n.name
+    )
+    await runReportingErrors(
+      async () => {
+        const sourceDoc = await window.klartext.readDocument(source.rootId, source.relativePath)
+        // Main creates the file exclusively, so a name taken since the tree was listed fails
+        // instead of overwriting; then the next free name is tried.
+        for (let attempt = 0; ; attempt++) {
+          const pastedName = pickFreeCopyName(source.name, existingNames)
+          const pastedRelPath = targetDir ? `${targetDir}/${pastedName}` : pastedName
+          try {
+            await window.klartext.createDocument(targetRootId, pastedRelPath, sourceDoc.content)
+          } catch (err) {
+            if (attempt < 20 && /already exists/.test(errorMessageOf(err))) {
+              existingNames.push(pastedName)
+              continue
+            }
+            throw err
+          }
+          await onRefreshGit()
+          onOpenDocument(targetRootId, pastedRelPath)
+          return
+        }
+      },
+      {
+        what: `Could not paste "${source.name}"`,
+        hint: 'Check that the original still exists and the target folder is writable.'
+      },
+      setSidebarError
+    )
   }
 
-  const handleDeleteTreeFile = async (rootId: string, relativePath: string) => {
+  const deleteTreeEntry = async (rootId: string, relativePath: string) => {
     if (onDeleteFileInRoot) {
       await onDeleteFileInRoot(rootId, relativePath)
     } else {
@@ -736,6 +946,32 @@ export const MultiRootSidebar: React.FC<{
     ) {
       setSelectedFolder({ rootId, relativePath: '' })
     }
+  }
+
+  // Asks first (naming the item, and for a folder how many files it holds), then moves it to the
+  // OS trash.
+  const requestDeleteTreeEntry = (item: {
+    rootId: string
+    relativePath: string
+    name: string
+    isDirectory: boolean
+  }) => {
+    const fileCount = item.isDirectory
+      ? countFilesInFolder(treesByRoot[item.rootId] || [], item.relativePath)
+      : 0
+    setConfirmRequest({
+      ...deleteConfirmation({ name: item.name, isDirectory: item.isDirectory, fileCount }),
+      run: async () => {
+        await runReportingErrors(
+          () => deleteTreeEntry(item.rootId, item.relativePath),
+          {
+            what: `Could not delete "${item.name}"`,
+            hint: 'It was not deleted. Check that it is not in use, or delete it in your file manager.'
+          },
+          setSidebarError
+        )
+      }
+    })
   }
 
   const resolveDraggedItem = (
@@ -845,6 +1081,27 @@ export const MultiRootSidebar: React.FC<{
     setCustomOrder(nextCustomOrder, true)
   }
 
+  // Moves a dragged item; the custom order is applied only once the move has succeeded.
+  const moveTreeItem = async (
+    rootId: string,
+    source: { relativePath: string; name: string },
+    nextRelPath: string,
+    applyOrder: () => void
+  ) => {
+    const targetFolder = nextRelPath.includes('/')
+      ? nextRelPath.slice(0, nextRelPath.lastIndexOf('/'))
+      : ''
+    const moved = await runReportingErrors(
+      () => onRenameFileInRoot?.(rootId, source.relativePath, nextRelPath),
+      {
+        what: `Could not move "${source.name}" to ${targetFolder ? `"${targetFolder}"` : 'the top folder'}`,
+        hint: 'Nothing was moved. Check that no item there has the same name.'
+      },
+      setSidebarError
+    )
+    if (moved) applyOrder()
+  }
+
   const handleDropIntoTarget = (
     targetRootId: string,
     targetFolderRelPath: string,
@@ -881,14 +1138,15 @@ export const MultiRootSidebar: React.FC<{
       .map((n) => n.relativePath)
       .filter((rel) => rel !== nextRelPath)
     existingOrder.push(nextRelPath)
-    setCustomOrder(
-      {
-        ...customOrder,
-        [dirOrderKey]: existingOrder
-      },
-      true
+    void moveTreeItem(targetRootId, source, nextRelPath, () =>
+      setCustomOrder(
+        {
+          ...customOrder,
+          [dirOrderKey]: existingOrder
+        },
+        true
+      )
     )
-    void onRenameFileInRoot?.(targetRootId, source.relativePath, nextRelPath)
   }
 
   const renderTreeNodes = (rootId: string, nodes: FileTreeNode[], parentRelPath = '') => {
@@ -1194,14 +1452,15 @@ export const MultiRootSidebar: React.FC<{
             } else {
               const nextRelPath = parentRelPath ? `${parentRelPath}/${src.name}` : src.name
               if (nextRelPath !== src.relativePath) {
-                handleReorderTreeItem(
-                  rootId,
-                  parentRelPath,
-                  nextRelPath,
-                  node.relativePath,
-                  explicitPlacement
+                void moveTreeItem(rootId, src, nextRelPath, () =>
+                  handleReorderTreeItem(
+                    rootId,
+                    parentRelPath,
+                    nextRelPath,
+                    node.relativePath,
+                    explicitPlacement
+                  )
                 )
-                void onRenameFileInRoot?.(rootId, src.relativePath, nextRelPath)
               }
             }
           }}
@@ -1284,11 +1543,20 @@ export const MultiRootSidebar: React.FC<{
           {!isRenaming && otherRoots.length > 0 && (
             <button
               type="button"
-              title={`Move ${node.name} to ${otherRoots[0].name} (with assets)`}
+              title={`Move ${node.name} to another root (with assets)`}
+              aria-haspopup="menu"
               data-testid={`move-cross-root-${rootId}-${node.relativePath}`}
               onClick={(e) => {
                 e.stopPropagation()
-                onMoveFileCrossRoot(rootId, node.relativePath, otherRoots[0].id)
+                setFileContextMenu(null)
+                const rect = e.currentTarget.getBoundingClientRect()
+                setMoveMenu({
+                  rootId,
+                  relativePath: node.relativePath,
+                  name: node.name,
+                  x: rect.left,
+                  y: rect.bottom + 2
+                })
               }}
               className="opacity-0 group-hover:opacity-100 px-1 py-0.5 rounded-sm bg-panel border border-subtle text-[10px] text-muted hover:text-primary"
             >
@@ -1387,6 +1655,76 @@ export const MultiRootSidebar: React.FC<{
       data-testid="left-sidebar"
       className="h-full flex flex-col bg-app border-r border-subtle select-none overflow-hidden relative"
     >
+      {sidebarError && (
+        <div
+          role="alert"
+          data-testid="sidebar-action-error"
+          className="m-2 mb-0 p-2 rounded-sm bg-secondary border border-danger text-danger text-xs font-medium flex items-start gap-2 shrink-0 select-text"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span className="flex-1 break-words">{sidebarError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            data-testid="sidebar-action-error-dismiss"
+            onClick={() => setSidebarError('')}
+            className="px-1.5 rounded-sm text-muted hover:text-primary"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {confirmRequest && (
+        <SidebarConfirmDialog
+          title={confirmRequest.title}
+          message={confirmRequest.message}
+          confirmLabel={confirmRequest.confirmLabel}
+          busy={confirmBusy}
+          onConfirm={() => void runConfirmedAction()}
+          onCancel={() => setConfirmRequest(null)}
+        />
+      )}
+
+      {moveMenu && (
+        <div
+          role="menu"
+          aria-label={`Move ${moveMenu.name} to`}
+          data-testid="move-cross-root-menu"
+          onClick={(e) => e.stopPropagation()}
+          style={{ left: moveMenu.x, top: moveMenu.y }}
+          className="fixed z-50 min-w-44 py-1 bg-panel border border-subtle rounded-md shadow-lg text-xs"
+        >
+          <div className="px-3 py-1 text-[10px] font-semibold uppercase text-muted">
+            Move to root
+          </div>
+          {moveTargetRoots(roots, workspaceOrder, moveMenu.rootId).map((target) => (
+            <button
+              key={target.id}
+              type="button"
+              role="menuitem"
+              data-testid={`move-cross-root-target-${target.id}`}
+              onClick={() => {
+                const item = moveMenu
+                setMoveMenu(null)
+                void runReportingErrors(
+                  () => onMoveFileCrossRoot(item.rootId, item.relativePath, target.id),
+                  {
+                    what: `Could not move "${item.name}" to ${target.name}`,
+                    hint: 'Nothing was moved. Check that the root is still available.'
+                  },
+                  setSidebarError
+                )
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-secondary text-primary flex items-center gap-2"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 text-muted" />
+              <span className="truncate">{target.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* TAB 1: MULTI-ROOT FILE EXPLORER */}
       {activeTab === 'explorer' && (
         <div
@@ -2503,10 +2841,7 @@ export const MultiRootSidebar: React.FC<{
             type="button"
             data-testid="context-menu-delete"
             onClick={() => {
-              handleDeleteTreeFile(
-                fileContextMenu.rootId,
-                fileContextMenu.relativePath
-              )
+              requestDeleteTreeEntry(fileContextMenu)
               setFileContextMenu(null)
             }}
             className="w-full text-left px-3 py-1.5 hover:bg-secondary text-danger flex items-center gap-2"
@@ -2564,10 +2899,12 @@ export const MultiRootSidebar: React.FC<{
               <button
                 type="button"
                 data-testid="global-replace-confirm-btn"
-                onClick={handleExecuteReplace}
-                className="px-2 py-1 rounded-sm bg-secondary border border-subtle hover:border-accent text-primary font-medium"
+                onClick={() => void handleExecuteReplace()}
+                disabled={replaceBusy}
+                aria-busy={replaceBusy}
+                className="px-2 py-1 rounded-sm bg-secondary border border-subtle hover:border-accent text-primary font-medium disabled:opacity-50"
               >
-                Replace Checked
+                {replaceBusy ? 'Replacing…' : 'Replace Checked'}
               </button>
             </div>
           </div>
@@ -2591,7 +2928,28 @@ export const MultiRootSidebar: React.FC<{
             </div>
           )}
 
-          <div className="space-y-2 pt-1">
+          {searchStatus === 'loading' && searchResults.length === 0 && (
+            <div data-testid="search-status-loading" role="status" className="p-2 text-muted">
+              Searching…
+            </div>
+          )}
+          {searchStatus === 'done' && searchResults.length === 0 && (
+            <div data-testid="search-status-empty" role="status" className="p-2 text-muted">
+              No matches for “{searchQuery.trim()}”
+              {selectedSearchRoot === 'ALL' ? ' in any root.' : ' in this root.'}
+            </div>
+          )}
+          {searchStatus === 'error' && searchError && (
+            <div
+              role="alert"
+              data-testid="search-status-error"
+              className="p-2 rounded-sm bg-secondary border border-danger text-danger font-medium"
+            >
+              {searchError}
+            </div>
+          )}
+
+          <div className="space-y-2 pt-1" aria-busy={searchStatus === 'loading'}>
             {searchResults.map((fileHit) => {
               const key = `${fileHit.rootId}::${fileHit.relativePath}`
               return (
@@ -2700,11 +3058,17 @@ export const MultiRootSidebar: React.FC<{
               <button
                 type="button"
                 data-testid="sync-all-repos-btn"
-                onClick={onSyncAllRepos}
-                className="px-2 py-1 rounded-sm bg-accent text-white font-medium flex items-center gap-1"
+                onClick={() => void handleSyncAllRepos()}
+                disabled={syncBusy}
+                aria-busy={syncBusy}
+                className="px-2 py-1 rounded-sm bg-accent text-white font-medium flex items-center gap-1 disabled:opacity-60"
               >
-                <GitBranch className="w-3 h-3" />
-                <span>Sync All Repos</span>
+                {syncBusy ? (
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                ) : (
+                  <GitBranch className="w-3 h-3" />
+                )}
+                <span>{syncBusy ? 'Syncing…' : 'Sync All Repos'}</span>
               </button>
             </div>
           </div>
@@ -2735,6 +3099,22 @@ export const MultiRootSidebar: React.FC<{
                   </span>
                 </div>
 
+                {(syncErrors[root.id] || repoActionErrors[root.id]) && (
+                  <div
+                    role="alert"
+                    data-testid={`git-repo-error-${root.id}`}
+                    className="p-2 rounded-sm bg-secondary border border-danger text-danger text-[11px] space-y-1 select-text break-words"
+                  >
+                    {syncErrors[root.id] && (
+                      <div>
+                        Sync failed: {syncErrors[root.id].replace(/\.$/, '')}. Fix the problem
+                        (network, sign-in or conflicts) and press Sync All Repos again.
+                      </div>
+                    )}
+                    {repoActionErrors[root.id] && <div>{repoActionErrors[root.id]}</div>}
+                  </div>
+                )}
+
                 {st.isGitRepo && (
                   <>
                     <div className="text-[11px] text-muted flex items-center justify-between">
@@ -2755,7 +3135,7 @@ export const MultiRootSidebar: React.FC<{
                           <button
                             type="button"
                             data-testid={`git-abort-merge-${root.id}`}
-                            onClick={() => onAbortMergeRepo(root.id)}
+                            onClick={() => requestAbortMerge(root.id, root.name)}
                             className="px-1.5 py-0.5 rounded-sm bg-panel border border-subtle text-primary text-[10px]"
                           >
                             Abort Merge
@@ -2774,7 +3154,7 @@ export const MultiRootSidebar: React.FC<{
                                 type="button"
                                 data-testid={`git-resolve-current-${root.id}-${cf}`}
                                 onClick={() =>
-                                  onResolveConflictFromGitPanel(root.id, cf, 'current')
+                                  void handleResolveConflict(root.id, root.name, cf, 'current')
                                 }
                                 className="px-1.5 py-0.5 rounded-sm bg-panel border border-subtle text-[10px]"
                               >
@@ -2784,7 +3164,7 @@ export const MultiRootSidebar: React.FC<{
                                 type="button"
                                 data-testid={`git-resolve-incoming-${root.id}-${cf}`}
                                 onClick={() =>
-                                  onResolveConflictFromGitPanel(root.id, cf, 'incoming')
+                                  void handleResolveConflict(root.id, root.name, cf, 'incoming')
                                 }
                                 className="px-1.5 py-0.5 rounded-sm bg-panel border border-subtle text-[10px]"
                               >
@@ -2793,7 +3173,9 @@ export const MultiRootSidebar: React.FC<{
                               <button
                                 type="button"
                                 data-testid={`git-resolve-both-${root.id}-${cf}`}
-                                onClick={() => onResolveConflictFromGitPanel(root.id, cf, 'both')}
+                                onClick={() =>
+                                  void handleResolveConflict(root.id, root.name, cf, 'both')
+                                }
                                 className="px-1.5 py-0.5 rounded-sm bg-accent text-white text-[10px]"
                               >
                                 Accept Both
@@ -2819,14 +3201,10 @@ export const MultiRootSidebar: React.FC<{
                       <button
                         type="button"
                         data-testid={`git-commit-btn-${root.id}`}
-                        disabled={st.conflictedFiles.length > 0}
-                        onClick={() => {
-                          const msg = commitMessages[root.id]?.trim()
-                          if (msg) {
-                            onCommitRepo(root.id, msg)
-                            setCommitMessages((p) => ({ ...p, [root.id]: '' }))
-                          }
-                        }}
+                        aria-label={`Commit ${root.name}`}
+                        disabled={st.conflictedFiles.length > 0 || Boolean(commitBusy[root.id])}
+                        aria-busy={Boolean(commitBusy[root.id])}
+                        onClick={() => void handleCommitRepo(root.id, root.name)}
                         className="px-2 py-1 rounded-sm bg-accent text-white disabled:opacity-40"
                       >
                         <Check className="w-3.5 h-3.5" />
