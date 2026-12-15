@@ -52,6 +52,7 @@ import {
   resolveTemplateCwd
 } from '../../security/template-command-policy'
 import { MultiRootRegistry, atomicWriteFile } from '../../workspace/multi-root-registry'
+import { createFileExclusive, moveEntryToTrash } from '../../workspace/entry-ops'
 import { AssetAndDocumentService } from '../../assets/asset-service'
 import { RecoveryService } from '../../recovery/recovery-service'
 import { MultiRootWatcher } from '../../watcher/multi-root-watcher'
@@ -293,7 +294,8 @@ export function registerAllIpcHandlers(
     const { rootId, relativePath, content } = DocWriteRequestSchema.parse(rawInput)
     const absPath = registry.pathGuard.resolveScopedEntryPath(rootId, relativePath)
     watcher.markInternalWrite(rootId, relativePath, content)
-    await atomicWriteFile(absPath, content)
+    // Never overwrites: fails with '"<name>" already exists' if the target is taken.
+    await createFileExclusive(absPath, content)
     return { ok: true, relativePath }
   })
 
@@ -307,9 +309,8 @@ export function registerAllIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.DOC_DELETE, async (_e, rawInput) => {
     const { rootId, relativePath } = RootScopedPathSchema.parse(rawInput)
     const absPath = registry.pathGuard.resolveScopedEntryPath(rootId, relativePath)
-    if (fs.existsSync(absPath)) {
-      await fs.promises.rm(absPath, { recursive: true, force: true })
-    }
+    // To the OS trash, so a deleted note or folder can be restored. No fallback to a permanent delete.
+    await moveEntryToTrash(absPath, (p) => shell.trashItem(p))
     await recoveryService.clearSnapshot(rootId, relativePath)
     return { ok: true }
   })
