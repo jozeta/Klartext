@@ -28,3 +28,31 @@ Thumbs.db
 *.key
 *.p12
 *.pfx
+
+# Baseline entries (macOS / Windows / editors / Claude Code / logs / Node)
+.AppleDouble
+.LSOverride
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+~$*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.claude/worktrees/
+.worktrees/
+.superpowers/
+.playwright-mcp/
+PRODUCT_RESEARCH_AND_FEATURE_ROADMAP.md
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+# build/ holds electron-builder resources (entitlements) and is committed
