@@ -9,6 +9,9 @@ import { MultiRootRegistry } from '../../main/workspace/multi-root-registry'
 import {
   findDangerousConfigKey,
   githubAuthConfigEnv,
+  isGitAuthError,
+  networkEnv,
+  runWithAuthFallback,
   redactCredentials,
   redactRemoteUrl
 } from '../../main/git/git-safety'
@@ -260,5 +263,127 @@ describe('Git hardening: GitHub token never lands in .git/config or output', () 
     expect(
       redactCredentials("fatal: unable to access 'https://x-access-token:ghp_abc@github.com/a/b.git/': 403")
     ).toBe("fatal: unable to access 'https://github.com/a/b.git/': 403")
+  })
+})
+
+describe('Git hardening: GitHub token only as a fallback after an auth failure', () => {
+  it('runs without the token first and keeps the result when that works', async () => {
+    const used: Array<string | undefined> = []
+    const result = await runWithAuthFallback(
+      async (client: string | undefined) => {
+        used.push(client)
+        return 'ok'
+      },
+      (token) => token,
+      'tok'
+    )
+    expect(result).toBe('ok')
+    expect(used).toEqual([undefined])
+  })
+
+  it('retries once with the token after an authentication error', async () => {
+    const used: Array<string | undefined> = []
+    const result = await runWithAuthFallback(
+      async (client: string | undefined) => {
+        used.push(client)
+        if (!client) throw new Error("fatal: could not read Username for 'https://github.com': terminal prompts disabled")
+        return 'ok'
+      },
+      (token) => token,
+      'tok'
+    )
+    expect(result).toBe('ok')
+    expect(used).toEqual([undefined, 'tok'])
+  })
+
+  it('does not retry on other errors, or when there is no token', async () => {
+    let calls = 0
+    const failing = async () => {
+      calls++
+      throw new Error('fatal: not a git repository')
+    }
+    await expect(runWithAuthFallback(failing, (t) => t, 'tok')).rejects.toThrow('not a git repository')
+    expect(calls).toBe(1)
+    const authFail = async () => {
+      calls++
+      throw new Error('remote: Invalid username or password. Authentication failed')
+    }
+    calls = 0
+    await expect(runWithAuthFallback(authFail, (t) => t, undefined)).rejects.toThrow('Authentication failed')
+    expect(calls).toBe(1)
+  })
+
+  it('recognises git authentication errors', () => {
+    for (const msg of [
+      "fatal: Authentication failed for 'https://github.com/a/b.git/'",
+      "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+      'remote: Repository not found.',
+      'The requested URL returned error: 403',
+      'The requested URL returned error: 401'
+    ]) {
+      expect(isGitAuthError(new Error(msg)), msg).toBe(true)
+    }
+    expect(isGitAuthError(new Error('CONFLICT (content): Merge conflict in a.md'))).toBe(false)
+  })
+
+  it('never lets git wait on a terminal prompt for network commands', () => {
+    expect(networkEnv(undefined).GIT_TERMINAL_PROMPT).toBe('0')
+    expect(networkEnv('tok').GIT_TERMINAL_PROMPT).toBe('0')
+    expect(networkEnv('tok').GIT_CONFIG_KEY_0).toBe('http.https://github.com/.extraHeader')
+  })
+})
+
+describe('Git hardening: git-lfs and submodule config', () => {
+  it('refuses git-lfs keys that name a program', () => {
+    for (const key of [
+      'lfs.customtransfer.x.path',
+      'lfs.standalonetransferagent',
+      'lfs.https://example.com/.standalonetransferagent',
+      'lfs.extension.foo.clean',
+      'lfs.extension.foo.smudge'
+    ]) {
+      expect(findDangerousConfigKey(`local\t${key}=x\n`), key).toBe(key.toLowerCase())
+    }
+    expect(findDangerousConfigKey('local\tlfs.url=https://example.com/lfs\n')).toBeNull()
+  })
+
+  it('allows core.worktree when it points at the root itself (submodules)', () => {
+    const listing = 'local\tcore.worktree=../../../notes\n'
+    expect(findDangerousConfigKey(listing)).toBe('core.worktree')
+    expect(findDangerousConfigKey(listing, { worktreeIsRoot: true })).toBeNull()
+  })
+})
+
+describe('Git hardening: submodules', () => {
+  let tmp: string
+  beforeEach(() => {
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'klartext-submod-')))
+  })
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('keeps git working in a submodule root (git sets core.worktree itself)', async () => {
+    const lib = path.join(tmp, 'lib')
+    makeRepo(lib)
+    const parent = path.join(tmp, 'parent')
+    makeRepo(parent)
+    git(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'notes')
+    const sub = path.join(parent, 'notes')
+    expect(git(sub, 'config', '--local', 'core.worktree')).toMatch(/notes/)
+    fs.writeFileSync(path.join(sub, 'notes.md'), '# Changed\n')
+    const status = await new GitRepoInstance('r1', 'Notes', sub).getStatus()
+    expect(status.errorMessage ?? '').not.toMatch(/Git disabled/)
+    expect(status.state).toBe('Modified')
+  })
+
+  it('still refuses core.worktree pointing at another folder', async () => {
+    const repo = path.join(tmp, 'repo')
+    makeRepo(repo)
+    const elsewhere = path.join(tmp, 'elsewhere')
+    fs.mkdirSync(elsewhere)
+    git(repo, 'config', 'core.worktree', elsewhere)
+    const status = await new GitRepoInstance('r1', 'Repo', repo).getStatus()
+    expect(status.errorMessage).toMatch(/Git disabled.*core\.worktree/)
   })
 })

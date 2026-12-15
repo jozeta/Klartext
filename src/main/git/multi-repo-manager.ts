@@ -2,7 +2,7 @@ import type { GitCommitLogEntry, GitPullStrategy, GitRepoStatus } from '../../sh
 import { MultiRootRegistry } from '../workspace/multi-root-registry'
 import { RecoveryService } from '../recovery/recovery-service'
 import { GitRepoInstance, createSafeGit } from './repo-instance'
-import { githubAuthConfigEnv, redactCredentials } from './git-safety'
+import { networkEnv, redactCredentials, runWithAuthFallback } from './git-safety'
 
 export class MultiRepoManager {
   private instances = new Map<string, GitRepoInstance>()
@@ -122,17 +122,22 @@ export class MultiRepoManager {
     const destPath = pathMod.resolve(params.targetParentDir, params.folderName)
     await fsMod.promises.mkdir(params.targetParentDir, { recursive: true })
 
-    let token = params.token?.trim()
-    if (!token) {
-      try {
-        token = this.githubTokenProvider?.() ?? undefined
-      } catch {
-        token = undefined
-      }
-    }
-    const git = createSafeGit(undefined, githubAuthConfigEnv(token))
+    // A token typed into the wizard is used directly. Otherwise the user's own credentials go
+    // first and the saved token is only tried after an authentication error.
+    const explicitToken = params.token?.trim() || undefined
+    let savedToken: string | undefined
     try {
-      await git.clone(params.remoteUrl, destPath)
+      savedToken = this.githubTokenProvider?.() ?? undefined
+    } catch {
+      savedToken = undefined
+    }
+    const clone = (git: ReturnType<typeof createSafeGit>) => git.clone(params.remoteUrl, destPath)
+    try {
+      if (explicitToken) {
+        await clone(createSafeGit(undefined, networkEnv(explicitToken)))
+      } else {
+        await runWithAuthFallback(clone, (t) => createSafeGit(undefined, networkEnv(t)), savedToken)
+      }
     } catch (err) {
       throw new Error(redactCredentials(err instanceof Error ? err.message : String(err)))
     }
@@ -142,7 +147,10 @@ export class MultiRepoManager {
       path: destPath
     })
     this.syncInstancesWithRegistry()
-    const status = await this.getRepo(addedRoot.id).getStatus()
+    const repo = this.getRepo(addedRoot.id)
+    // Keep a token the user typed (saved or not) in memory so this repository can sync this session.
+    if (explicitToken) repo.setSessionToken(explicitToken)
+    const status = await repo.getStatus()
     return { rootId: addedRoot.id, status }
   }
 

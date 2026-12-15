@@ -18,8 +18,9 @@ import {
   SAFE_GIT_CONFIG,
   SAFE_GIT_UNSAFE_OPTIONS,
   findDangerousConfigKey,
+  networkEnv,
+  runWithAuthFallback,
   gitDisabledMessage,
-  githubAuthConfigEnv,
   redactCredentials
 } from './git-safety'
 
@@ -94,15 +95,31 @@ export class GitRepoInstance {
     this.getGithubToken = provider
   }
 
-  /** A client for network commands, carrying the saved GitHub token (github.com only) if any. */
-  private networkGit(): SimpleGit {
-    let token: string | null | undefined
-    try {
-      token = this.getGithubToken?.()
-    } catch {
-      token = undefined
+  /**
+   * A GitHub token for this root alone, held in memory only (a clone whose token the user chose
+   * not to save). It is used before the saved token.
+   */
+  private sessionToken?: string
+
+  setSessionToken(token: string | undefined): void {
+    this.sessionToken = token?.trim() || undefined
+  }
+
+  /**
+   * Runs a network command with the user's own git credentials, and retries once with the GitHub
+   * token Klartext holds (this root's session token, else the saved one) only after an
+   * authentication error. Git never waits on a terminal prompt.
+   */
+  private runNetwork<T>(op: (git: SimpleGit) => Promise<T>): Promise<T> {
+    let token: string | null | undefined = this.sessionToken
+    if (!token) {
+      try {
+        token = this.getGithubToken?.()
+      } catch {
+        token = undefined
+      }
     }
-    return token ? createSafeGit(this.rootPath, githubAuthConfigEnv(token)) : this.git
+    return runWithAuthFallback(op, (t) => createSafeGit(this.rootPath, networkEnv(t)), token)
   }
 
   /** Finds the repository containing the root; cached once found. */
@@ -179,8 +196,26 @@ export class GitRepoInstance {
         )
       }
     }
-    const key = findDangerousConfigKey(listing)
+    const worktreeIsRoot = /^(local|worktree)\tcore\.worktree=/im.test(listing)
+      ? await this.worktreeContainsRoot()
+      : false
+    const key = findDangerousConfigKey(listing, { worktreeIsRoot })
     if (key) throw new GitDisabledError(gitDisabledMessage(key))
+  }
+
+  /**
+   * True when git's work tree (which `core.worktree` sets) is this root or a folder containing it,
+   * as git itself sets up for submodules. A `core.worktree` pointing anywhere else is refused.
+   */
+  private async worktreeContainsRoot(): Promise<boolean> {
+    try {
+      const top = fs.realpathSync((await this.git.raw(['rev-parse', '--show-toplevel'])).trim())
+      const root = fs.realpathSync(this.rootPath)
+      const rel = path.relative(top, root)
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -469,7 +504,7 @@ export class GitRepoInstance {
   async fetch(): Promise<GitRepoStatus> {
     await this.enqueue(async () => {
       try {
-        await this.networkGit().fetch()
+        await this.runNetwork((git) => git.fetch())
         this.lastError = undefined
       } catch (err: any) {
         this.lastError = err?.message || String(err)
@@ -484,7 +519,7 @@ export class GitRepoInstance {
       await this.snapshotModifiedFilesBeforeMerge()
       try {
         const options = strategy === 'rebase' ? { '--rebase': 'true' } : { '--no-rebase': null }
-        await this.networkGit().pull(undefined, undefined, options as any)
+        await this.runNetwork((git) => git.pull(undefined, undefined, options as any))
         this.lastError = undefined
         this.lastSyncAt = Date.now()
       } catch (err: any) {
@@ -509,7 +544,7 @@ export class GitRepoInstance {
         if (status.conflicted.length > 0) {
           throw new Error('Cannot push while repository has unresolved merge conflicts')
         }
-        await this.networkGit().push()
+        await this.runNetwork((git) => git.push())
         this.lastError = undefined
         this.lastSyncAt = Date.now()
       } catch (err: any) {

@@ -233,6 +233,12 @@ export const GitHubWorkspaceWizardModal: React.FC<GitHubWorkspaceWizardModalProp
                   />
                   Store token in macOS Keychain via Electron safeStorage
                 </label>
+                {!saveTokenToKeychain && personalAccessToken.trim() && (
+                  <p className="mt-1 text-[11px] text-secondary">
+                    Without saving, Sync uses this token only until you quit Klartext. The token is
+                    never written into the repository.
+                  </p>
+                )}
               </div>
 
               {errorMsg && (
