@@ -43,7 +43,11 @@ function meaningfulLines(code: string, problems: string[]): SourceLine[] {
       problems.push(`Line ${i + 1}: ${text}`)
       continue
     }
-    if (text.startsWith('%%')) continue
+    if (text.startsWith('%%')) {
+      // The visual model has no place for comments, so regenerating would drop them.
+      problems.push(`Line ${i + 1}: comment (${text}) would be lost`)
+      continue
+    }
     const indent = (raw[i].match(/^[ \t]*/) || [''])[0].length
     out.push({ lineNo: i + 1, text, indent })
   }

@@ -66,7 +66,7 @@ describe('flowchart visual builder round trip', () => {
 
   it('round-trips supported flowcharts to the same model', () => {
     const samples = [
-      'flowchart RL\n  %% comment\n  A[Start] --> B{Is it?}\n  B -->|Yes| C[OK] --> D[Rethink]\n  B -- No --> E((End))',
+      'flowchart RL\n  A[Start] --> B{Is it?}\n  B -->|Yes| C[OK] --> D[Rethink]\n  B -- No --> E((End))',
       'graph TD;\n  A-->B;\n  B---C\n  C<-->D[(DB)]\n  D-.->E[[Sub]]\n  E==>F{{Hex}}\n  F --> G>Flag]\n  H("Round")',
       'flowchart LR\n    A["Client Request"] --> B{"Authenticated?"}\n    B -->|"Yes"| C("API Gateway")'
     ]
@@ -246,5 +246,17 @@ describe('built-in presets', () => {
       expect(preset, id).toBeDefined()
       expect(analyzeVisualRoundTrip(id, preset!.code), id).toEqual({ lossless: true, problems: [] })
     }
+  })
+})
+
+describe('%% comments are never dropped by a visual edit', () => {
+  it.each([
+    ['flowchart', 'flowchart LR\n  %% owner: ops team\n  A --> B'],
+    ['sequence', 'sequenceDiagram\n  %% note to self\n  A->>B: hi'],
+    ['kanban', 'kanban\n  %% backlog notes\n  todo[Todo]\n    t1[Write docs]']
+  ])('%s with a comment opens as code', (type, code) => {
+    const analysis = analyzeVisualRoundTrip(type, code)
+    expect(analysis.lossless).toBe(false)
+    expect(analysis.problems.join('\n')).toMatch(/%%/)
   })
 })
