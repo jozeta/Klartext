@@ -48,7 +48,7 @@ import {
 import { AutosaveScheduler } from '../features/editor/autosave-scheduler'
 import { applyExternalChange } from '../features/editor/external-change'
 import { editorTextToFileText } from '../features/editor/line-endings'
-import { placeAIResult } from '../features/ai/ai-result-placement'
+import { chooseAITarget, placeAIResult } from '../features/ai/ai-result-placement'
 import { describeSettingsError, rollbackSettings } from './settings-update'
 import { parentDirectory } from './paths'
 import {
@@ -1947,14 +1947,13 @@ export const App: React.FC = () => {
   }
 
   const openAICustomInstructionDialog = (explicitSelectedText?: string) => {
-    const domSel = window.getSelection()?.toString()?.trim() || ''
-    const cmSel = String((window as any).__klartextSelectedText || '').trim()
-    const initialSelectedText =
-      (explicitSelectedText && explicitSelectedText.trim()) ||
-      domSel ||
-      cmSel ||
-      activeTab?.content ||
-      ''
+    const domSel = window.getSelection()?.toString() || ''
+    const cmSel = String((window as any).__klartextSelectedText || '')
+    // Only text that occurs in the document can be replaced by the result later; the editor's
+    // own selection (Markdown source) comes before the DOM selection (rendered text).
+    const initialSelectedText = activeTab
+      ? chooseAITarget(activeTab.content, [explicitSelectedText, cmSel, domSel]).text
+      : ''
     setAiInstructionDialog({
       open: true,
       selectedText: initialSelectedText
@@ -1972,21 +1971,27 @@ export const App: React.FC = () => {
       await handleUpdateSettings({ rightSidebarOpen: true })
     }
     const requestId = `ai-${Date.now()}`
-    const domOrCmSel =
-      window.getSelection()?.toString()?.trim() ||
-      String((window as any).__klartextSelectedText || '').trim()
-    const originalText =
+    const target =
       selectedSnippet && selectedSnippet.trim().length > 0
+        ? chooseAITarget(activeTab.content, [selectedSnippet])
+        : chooseAITarget(activeTab.content, [
+            String((window as any).__klartextSelectedText || ''),
+            window.getSelection()?.toString() || ''
+          ])
+    // A snippet the user typed into the dialog is sent as is, even if it isn't in the document
+    // (accepting it then offers "Insert at cursor").
+    const originalText =
+      selectedSnippet && selectedSnippet.trim().length > 0 && target.wholeDocument &&
+      selectedSnippet.trim() !== activeTab.content.trim()
         ? selectedSnippet
-        : domOrCmSel.length > 0
-          ? domOrCmSel
-          : activeTab.content
+        : target.text
+    const wholeDocument = target.wholeDocument && originalText === target.text
     setPendingAIDiff({
       originalText,
       proposedText: '',
       isStreaming: true,
       requestId,
-      wholeDocument: originalText === activeTab.content
+      wholeDocument
     })
     try {
       await window.klartext.startAIStream({

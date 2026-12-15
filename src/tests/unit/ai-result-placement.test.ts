@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   canSubmitAIInstruction,
+  chooseAITarget,
   placeAIResult
 } from '../../renderer/features/ai/ai-result-placement'
 
@@ -70,5 +71,24 @@ describe('canSubmitAIInstruction', () => {
     expect(canSubmitAIInstruction('Summarise', true)).toBe(false)
     expect(canSubmitAIInstruction('  ', false)).toBe(false)
     expect(canSubmitAIInstruction('Summarise', false)).toBe(true)
+  })
+})
+
+describe('chooseAITarget', () => {
+  const doc = '# T\n\nAlpha beta.\n\nGamma.\n'
+
+  it('uses the first selection that occurs in the document', () => {
+    expect(chooseAITarget(doc, ['', 'not in doc', ' Alpha beta. '])).toEqual({
+      text: 'Alpha beta.',
+      wholeDocument: false
+    })
+  })
+
+  it('treats no usable selection, or a select-all, as a whole-document request', () => {
+    expect(chooseAITarget(doc, [undefined, 'rendered widget text'])).toEqual({
+      text: doc,
+      wholeDocument: true
+    })
+    expect(chooseAITarget(doc, [doc.trim()])).toEqual({ text: doc, wholeDocument: true })
   })
 })

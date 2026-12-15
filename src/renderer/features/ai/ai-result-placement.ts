@@ -40,3 +40,22 @@ export function placeAIResult(params: {
 export function canSubmitAIInstruction(instruction: string, isStreaming: boolean | undefined): boolean {
   return instruction.trim().length > 0 && !isStreaming
 }
+
+/**
+ * The text an AI request works on: the first candidate (explicit snippet, editor selection, DOM
+ * selection) that occurs in the document, so its result can be put back in place. With none, or
+ * when the selection is the whole document, the request is for the whole document.
+ */
+export function chooseAITarget(
+  documentText: string,
+  candidates: ReadonlyArray<string | undefined | null>
+): { text: string; wholeDocument: boolean } {
+  const doc = toLf(documentText)
+  for (const candidate of candidates) {
+    const text = toLf(candidate ?? '').trim()
+    if (!text || !doc.includes(text)) continue
+    if (text === doc.trim()) break
+    return { text, wholeDocument: false }
+  }
+  return { text: documentText, wholeDocument: true }
+}
