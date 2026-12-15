@@ -93,6 +93,21 @@ describe('Git hardening: repository-controlled config cannot run commands', () =
     expect(fs.existsSync(marker)).toBe(false)
   })
 
+  it('fails closed when the repository config cannot be listed with scopes', async () => {
+    git(repo, 'config', 'core.fsmonitor', script)
+    fs.writeFileSync(path.join(repo, 'notes.md'), '# Changed\n')
+    const instance = new GitRepoInstance('r1', 'Repo', repo)
+    const inner = (instance as unknown as { git: { raw: (args: string[]) => Promise<string> } }).git
+    const realRaw = inner.raw.bind(inner)
+    // Simulate a git without `--show-scope` support: the scoped listing errors.
+    inner.raw = (args: string[]) =>
+      args.includes('--show-scope') ? Promise.reject(new Error('unknown option')) : realRaw(args)
+    const status = await instance.getStatus()
+    expect(status.state).toBe('Error')
+    expect(status.errorMessage).toMatch(/Git disabled/)
+    expect(fs.existsSync(marker)).toBe(false)
+  })
+
   it('still works for a repo with only ordinary local settings', async () => {
     git(repo, 'config', 'remote.origin.url', 'https://github.com/example/repo.git')
     git(repo, 'config', 'core.autocrlf', 'false')
@@ -127,6 +142,19 @@ describe('Git hardening: repository-controlled config cannot run commands', () =
       'includeIf.gitdir:/x/.path',
       'gpg.program',
       'gpg.ssh.program',
+      'gpg.ssh.defaultKeyCommand',
+      'gpg.format',
+      'http.proxy',
+      'http.sslVerify',
+      'http.sslCAInfo',
+      'http.sslCAPath',
+      'http.sslCert',
+      'http.sslKey',
+      'http.cookieFile',
+      'http.extraHeader',
+      'http.https://github.com/.proxy',
+      'http.https://github.com/.sslVerify',
+      'remote.origin.proxy',
       'protocol.ext.allow',
       'url.https://evil.example/.insteadOf',
       'core.worktree'
@@ -139,6 +167,7 @@ describe('Git hardening: repository-controlled config cannot run commands', () =
     expect(findDangerousConfigKey('worktree\tcore.fsmonitor=true\n')).toBe('core.fsmonitor')
     // Overridden on every command or never used by Klartext.
     expect(findDangerousConfigKey('local\tcore.hookspath=.githooks\nlocal\talias.st=status\n')).toBeNull()
+    expect(findDangerousConfigKey('local\thttp.postbuffer=524288000\n')).toBeNull()
     expect(
       findDangerousConfigKey('local\tcore.bare=false\nlocal\tremote.origin.url=https://github.com/a/b\nlocal\tuser.name=X\n')
     ).toBeNull()

@@ -150,8 +150,26 @@ export class GitRepoInstance {
     try {
       listing = await this.git.raw(['config', '--list', '--show-scope', '--no-includes'])
     } catch {
-      // No readable config (e.g. not a repository): nothing local to distrust.
-      return
+      // Fail closed: if this is a repository whose settings we can't read with scopes (for
+      // example an old git without --show-scope), fall back to the local file alone, and refuse
+      // git when even that can't be read. Only a folder that isn't a repository is skipped.
+      try {
+        const local = await this.git.raw(['config', '--local', '--list', '--no-includes'])
+        listing = local
+          .split('\n')
+          .filter((line) => line.length > 0)
+          .map((line) => `local\t${line}`)
+          .join('\n')
+      } catch {
+        const isRepo = await this.git
+          .raw(['rev-parse', '--git-dir'])
+          .then(() => true)
+          .catch(() => false)
+        if (!isRepo) return
+        throw new GitDisabledError(
+          "Git disabled for this folder: Klartext couldn't read its .git/config to check it is safe. Update Git or check the file."
+        )
+      }
     }
     const key = findDangerousConfigKey(listing)
     if (key) throw new GitDisabledError(gitDisabledMessage(key))

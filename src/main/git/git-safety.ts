@@ -33,7 +33,6 @@ const DANGEROUS_EXACT = new Set([
   'sequence.editor',
   'diff.external',
   'credential.helper',
-  'gpg.program',
   'include.path'
 ])
 
@@ -43,7 +42,11 @@ const DANGEROUS_PATTERNS: RegExp[] = [
   /^filter\..+\.(clean|smudge|process)$/,
   /^credential\..+\.helper$/,
   /^remote\..+\.(uploadpack|receivepack)$/,
-  /^gpg\..+\.program$/,
+  // Every gpg.* key: gpg.program, gpg.<format>.program, gpg.ssh.defaultKeyCommand, …
+  /^gpg\./,
+  // Transport settings that could send a token through a proxy or past TLS checks.
+  /^http\.(.+\.)?(proxy|proxyauthmethod|proxysslcert|proxysslkey|proxysslcainfo|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslbackend|sslcertpasswordprotected|cookiefile|savecookies|extraheader|curloptresolve|emptyauth|followredirects)$/,
+  /^remote\..+\.proxy$/,
   /^includeif\..+\.path$/,
   /^protocol\./,
   /^url\..+\.(insteadof|pushinsteadof)$/
