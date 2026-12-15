@@ -3,7 +3,7 @@ import path from 'path'
 import zlib from 'zlib'
 import { MultiRootRegistry, atomicWriteFile } from '../workspace/multi-root-registry'
 import { renderMarkdownDocument, extractFrontmatter } from '../../shared/markdown/pipeline'
-import { htmlToCleanMarkdown } from '../../shared/markdown/export-formats'
+import { extractHtmlMetadata, htmlToCleanMarkdown } from '../../shared/markdown/export-formats'
 
 const NORDIC_EXPORT_STYLES = `
   :root {
@@ -289,6 +289,35 @@ export function generateDocxBufferFromMarkdown(markdown: string, title?: string)
   ])
 }
 
+/** How much of a page the URL preview reads: titles and descriptions sit at the top. */
+export const URL_METADATA_MAX_BYTES = 512 * 1024
+/** How much of a page the Web Clipper reads. */
+export const WEB_CLIP_MAX_BYTES = 4 * 1024 * 1024
+
+/**
+ * Reads a response body as UTF-8 text, at most `maxBytes` of it; the rest is never downloaded.
+ * A hostile or endless page can't fill memory or keep the parser busy.
+ */
+export async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const room = maxBytes - total
+      const part = value.byteLength > room ? value.subarray(0, room) : value
+      chunks.push(part)
+      total += part.byteLength
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  return new TextDecoder('utf-8').decode(Buffer.concat(chunks))
+}
+
 export class ExportService {
   constructor(private registry: MultiRootRegistry) {}
 
@@ -418,8 +447,8 @@ export class ExportService {
           'User-Agent': 'Klartext-Markdown-Editor/1.3'
         }
       })
-      const rawHtml = await res.text()
-      const parsed = htmlToCleanMarkdown(rawHtml, url)
+      const rawHtml = await readBodyCapped(res, URL_METADATA_MAX_BYTES)
+      const parsed = extractHtmlMetadata(rawHtml, url)
       return {
         url,
         title: parsed.title || domain,
@@ -459,7 +488,7 @@ export class ExportService {
           'User-Agent': 'Klartext-Markdown-Editor/1.3'
         }
       })
-      const rawHtml = await res.text()
+      const rawHtml = await readBodyCapped(res, WEB_CLIP_MAX_BYTES)
       const parsed = htmlToCleanMarkdown(rawHtml, url)
       return {
         url,
