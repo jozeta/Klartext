@@ -54,4 +54,30 @@ describe('createCoalescedRunner', () => {
     await vi.advanceTimersByTimeAsync(10)
     expect(run).toHaveBeenCalledTimes(2)
   })
+
+  it('still runs at least every maxWaitMs while triggers keep coming (no stall)', async () => {
+    const run = vi.fn(async () => {})
+    const trigger = createCoalescedRunner(run, 250, 1000)
+    // A file rewritten every 100 ms for 3 s: a pure trailing debounce would never fire.
+    for (let t = 0; t < 3000; t += 100) {
+      trigger()
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(run.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(run.mock.calls.length).toBeLessThanOrEqual(4)
+    await vi.advanceTimersByTimeAsync(1000)
+    const settled = run.mock.calls.length
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(run).toHaveBeenCalledTimes(settled)
+  })
+
+  it('defaults to a 1 s max wait', async () => {
+    const run = vi.fn(async () => {})
+    const trigger = createCoalescedRunner(run, 250)
+    for (let t = 0; t < 1100; t += 100) {
+      trigger()
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(run).toHaveBeenCalledTimes(1)
+  })
 })
