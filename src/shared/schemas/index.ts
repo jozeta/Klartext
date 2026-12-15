@@ -438,6 +438,28 @@ export const GitActionRequestSchema = z.object({
   strategy: GitPullStrategySchema.optional()
 })
 
+/** Credentials embedded in an http(s) URL would be saved by git as `remote.origin.url`. */
+const URL_WITH_HTTP_CREDENTIALS = /^https?:\/\/[^/@]+@/i
+
+export const GitCloneRequestSchema = z.object({
+  remoteUrl: z
+    .string()
+    .min(1)
+    .max(2048)
+    .refine((url) => !URL_WITH_HTTP_CREDENTIALS.test(url), {
+      message: 'Remove the user name or token from the URL; enter the token separately'
+    }),
+  targetParentDir: z.string().min(1),
+  folderName: z.string().min(1),
+  alias: z.string().optional(),
+  /** GitHub token for this clone only; sent as an HTTP header, never stored in the repository. */
+  token: z
+    .string()
+    .max(512)
+    .regex(/^[\x21-\x7e]+$/, 'Token contains invalid characters')
+    .optional()
+})
+
 export const GitConflictResolveRequestSchema = z.object({
   rootId: z.string().min(1),
   relativePath: z.string().min(1),

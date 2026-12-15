@@ -1,17 +1,27 @@
-import { simpleGit } from 'simple-git'
 import type { GitCommitLogEntry, GitPullStrategy, GitRepoStatus } from '../../shared/types'
 import { MultiRootRegistry } from '../workspace/multi-root-registry'
 import { RecoveryService } from '../recovery/recovery-service'
-import { GitRepoInstance } from './repo-instance'
+import { GitRepoInstance, createSafeGit } from './repo-instance'
+import { githubAuthConfigEnv, redactCredentials } from './git-safety'
 
 export class MultiRepoManager {
   private instances = new Map<string, GitRepoInstance>()
+  private githubTokenProvider?: () => string | null | undefined
 
   constructor(
     private registry: MultiRootRegistry,
     private recoveryService?: RecoveryService
   ) {
     this.syncInstancesWithRegistry()
+  }
+
+  /**
+   * Supplies the saved GitHub token (from the OS keychain). It is sent only to github.com, as an
+   * HTTP header for one command at a time, and never written to a repository's `.git/config`.
+   */
+  setGithubTokenProvider(provider?: () => string | null | undefined): void {
+    this.githubTokenProvider = provider
+    for (const instance of this.instances.values()) instance.setGithubTokenProvider(provider)
   }
 
   syncInstancesWithRegistry(): void {
@@ -29,7 +39,13 @@ export class MultiRepoManager {
       if (!existing) {
         this.instances.set(
           root.id,
-          new GitRepoInstance(root.id, root.name, root.path, this.recoveryService)
+          new GitRepoInstance(
+            root.id,
+            root.name,
+            root.path,
+            this.recoveryService,
+            this.githubTokenProvider
+          )
         )
       } else {
         existing.rootName = root.name
@@ -88,7 +104,7 @@ export class MultiRepoManager {
         behind: 0,
         files: [],
         conflictedFiles: [],
-        errorMessage: res.reason?.message || String(res.reason)
+        errorMessage: redactCredentials(res.reason?.message || String(res.reason))
       }
     })
   }
@@ -98,17 +114,28 @@ export class MultiRepoManager {
     targetParentDir: string
     folderName: string
     alias?: string
+    /** GitHub token for this clone only; falls back to the saved token. Never stored in the repo. */
+    token?: string
   }): Promise<{ rootId: string; status: GitRepoStatus }> {
     const pathMod = await import('path')
     const fsMod = await import('fs')
     const destPath = pathMod.resolve(params.targetParentDir, params.folderName)
     await fsMod.promises.mkdir(params.targetParentDir, { recursive: true })
 
-    const git = simpleGit({
-      config: ['core.hooksPath=/dev/null'],
-      unsafe: { allowUnsafeHooksPath: true }
-    })
-    await git.clone(params.remoteUrl, destPath)
+    let token = params.token?.trim()
+    if (!token) {
+      try {
+        token = this.githubTokenProvider?.() ?? undefined
+      } catch {
+        token = undefined
+      }
+    }
+    const git = createSafeGit(undefined, githubAuthConfigEnv(token))
+    try {
+      await git.clone(params.remoteUrl, destPath)
+    } catch (err) {
+      throw new Error(redactCredentials(err instanceof Error ? err.message : String(err)))
+    }
 
     const addedRoot = this.registry.addRoot({
       name: params.alias || params.folderName,

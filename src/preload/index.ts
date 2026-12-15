@@ -185,6 +185,8 @@ export const klartextApi = {
     targetParentDir: string
     folderName: string
     alias?: string
+    /** GitHub token for this clone only; never stored in the repository. */
+    token?: string
   }): Promise<{ rootId: string; status: GitRepoStatus }> =>
     ipcRenderer.invoke(IPC_CHANNELS.GIT_CLONE, params),
   gitStage: (rootId: string, files?: string[]): Promise<GitRepoStatus> =>

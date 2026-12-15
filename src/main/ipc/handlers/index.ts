@@ -39,6 +39,7 @@ import {
   ExcalidrawSaveRequestSchema,
   ExportRequestSchema,
   GitActionRequestSchema,
+  GitCloneRequestSchema,
   GitConflictResolveRequestSchema,
   RootScopedPathSchema,
   SearchQueryRequestSchema,
@@ -56,6 +57,7 @@ import { RecoveryService } from '../../recovery/recovery-service'
 import { MultiRootWatcher } from '../../watcher/multi-root-watcher'
 import { MultiRootSearchService } from '../../search/search-service'
 import { MultiRepoManager } from '../../git/multi-repo-manager'
+import { redactRemoteUrl } from '../../git/git-safety'
 import { LocalAIOrchestrator } from '../../ai/orchestrator'
 import { SettingsAndCredentialService } from '../../settings/settings-service'
 import { ExportService } from '../../export/export-service'
@@ -459,7 +461,8 @@ export function registerAllIpcHandlers(
             cwd: execCwd,
             timeout: 3000
           })
-          powerVariables[expr] = stdout.trim() || 'local'
+          // Never print a token embedded in the remote URL into a document.
+          powerVariables[expr] = redactRemoteUrl(stdout.trim()) || 'local'
           continue
         }
         if (lower === 'cpu_cores' || lower === 'cores' || lower === 'cpus') {
@@ -673,15 +676,11 @@ export function registerAllIpcHandlers(
     return gitManager.getRepo(rootId).initRepo()
   })
 
+  // The saved GitHub token is sent to github.com per command, never written to .git/config.
+  gitManager.setGithubTokenProvider(() => settingsService.getSecret('github.pat'))
+
   ipcMain.handle(IPC_CHANNELS.GIT_CLONE, async (_e, rawInput) => {
-    const input = z
-      .object({
-        remoteUrl: z.string().min(1),
-        targetParentDir: z.string().min(1),
-        folderName: z.string().min(1),
-        alias: z.string().optional()
-      })
-      .parse(rawInput)
+    const input = GitCloneRequestSchema.parse(rawInput)
     return gitManager.cloneAndMountRepository(input)
   })
 

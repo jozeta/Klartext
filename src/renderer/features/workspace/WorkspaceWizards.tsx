@@ -94,28 +94,28 @@ export const GitHubWorkspaceWizardModal: React.FC<GitHubWorkspaceWizardModalProp
     const cleanParent = parentDir.trim().replace(/\/+$/, '') || '/tmp'
     const targetDir = `${cleanParent}/${finalFolder}`
 
-    let cloneUrlToUse = normalizedRepoUrl
-    if (personalAccessToken.trim() && cloneUrlToUse.startsWith('https://github.com/')) {
+    // The token goes to the main process separately and is sent as an HTTP header for the clone
+    // only; putting it in the URL would store it in the clone's .git/config.
+    let token: string | undefined
+    if (personalAccessToken.trim() && normalizedRepoUrl.startsWith('https://github.com/')) {
+      token = personalAccessToken.trim()
       if (saveTokenToKeychain) {
         try {
-          await window.klartext.setCredential('github.pat', personalAccessToken.trim())
+          await window.klartext.setCredential('github.pat', token)
         } catch {
           // non-fatal keychain error
         }
       }
-      cloneUrlToUse = cloneUrlToUse.replace(
-        'https://github.com/',
-        `https://x-access-token:${encodeURIComponent(personalAccessToken.trim())}@github.com/`
-      )
     }
 
     setIsCloning(true)
     try {
       const clonedRoot = await window.klartext.gitClone({
-        remoteUrl: cloneUrlToUse,
+        remoteUrl: normalizedRepoUrl,
         targetParentDir: cleanParent,
         folderName: finalFolder,
-        alias: finalName
+        alias: finalName,
+        token
       })
       onCloneSuccess(clonedRoot)
     } catch (err) {
