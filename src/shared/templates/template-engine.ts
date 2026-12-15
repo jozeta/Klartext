@@ -1286,6 +1286,27 @@ export function evaluateTemplateFileName(
 }
 
 /**
+ * Same as `text.replace(/<%([\s\S]*?)%>/g, replacer)`, but stops as soon as no closing `%>` is
+ * left, so text with many unclosed `<%` stays linear instead of quadratic.
+ */
+function replaceTemplateTags(
+  text: string,
+  replacer: (fullMatch: string, inner: string) => string
+): string {
+  let out = ''
+  let pos = 0
+  for (;;) {
+    const start = text.indexOf('<%', pos)
+    if (start === -1) break
+    const end = text.indexOf('%>', start + 2)
+    if (end === -1) break
+    out += text.slice(pos, start) + replacer(text.slice(start, end + 2), text.slice(start + 2, end))
+    pos = end + 2
+  }
+  return out + text.slice(pos)
+}
+
+/**
  * Evaluates all `<% ... %>` dynamic template variables in `templateContent`
  * and returns the rendered text along with an optional `cursorOffset` if `<% cursor %>` was present.
  */
@@ -1328,7 +1349,7 @@ export function evaluateTemplateVariables(
 
   const CURSOR_SENTINEL = '\u0000KLARTEXT_CURSOR_SENTINEL\u0000'
 
-  const replaced = templateContent.replace(/<%([\s\S]*?)%>/g, (fullMatch, rawInner: string) => {
+  const replaced = replaceTemplateTags(templateContent, (fullMatch, rawInner) => {
     const expr = rawInner.trim()
     if (!expr) return fullMatch
     const lower = expr.toLowerCase()
@@ -1726,7 +1747,8 @@ export function evaluateTemplateVariables(
 
 export function extractPowerTemplateExpressions(templateContent: string): string[] {
   const expressions = new Set<string>()
-  const regex = /<%\s*([^%]+?)\s*%>/g
+  // `<%([^%]*)%>` then trim: same matches as `<%\s*([^%]+?)\s*%>` without its cubic backtracking
+  const regex = /<%([^%]*)%>/g
   let match: RegExpExecArray | null
   while ((match = regex.exec(templateContent)) !== null) {
     const expr = match[1].trim()

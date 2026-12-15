@@ -27,6 +27,7 @@ import {
   completeOrAppendTagInInput,
   extractActiveTagFilterQuery,
   formatTagWithHash,
+  mergeTagInput,
   parseTagListInput,
   stripTagHash
 } from '../../../shared/markdown/dynamic-workspace'
@@ -34,6 +35,8 @@ import {
 export interface FrontmatterPropertiesPanelProps {
   activeTabKey: string | null
   frontmatter: Record<string, unknown> | null
+  /** Parse error of an existing frontmatter block; the fields are read-only while it is set. */
+  frontmatterError?: string | null
   allDocumentContents: string[]
   settings: AppSettings
   evaluationContext?: TemplateEvaluationContext
@@ -89,6 +92,7 @@ const MONTH_NAMES = [
 export const FrontmatterPropertiesPanel: React.FC<FrontmatterPropertiesPanelProps> = ({
   activeTabKey,
   frontmatter,
+  frontmatterError = null,
   allDocumentContents,
   settings,
   evaluationContext,
@@ -693,14 +697,9 @@ export const FrontmatterPropertiesPanel: React.FC<FrontmatterPropertiesPanelProp
   }
 
   const renderTagsField = (key: string, rawVal: unknown, strVal: string) => {
+    // Existing list items are kept verbatim (`machine learning`, `c#`); only new input is normalized
     const currentTags: string[] = Array.isArray(rawVal)
-      ? Array.from(
-          new Set(
-            rawVal
-              .flatMap((t) => parseTagListInput(String(t ?? '')))
-              .filter(Boolean)
-          )
-        )
+      ? Array.from(new Set(rawVal.map((t) => String(t ?? '').trim()).filter(Boolean)))
       : parseTagListInput(strVal)
 
     const formattedTagsStr = currentTags.join(', ')
@@ -785,8 +784,7 @@ export const FrontmatterPropertiesPanel: React.FC<FrontmatterPropertiesPanelProp
               const val = e.target.value
               setTypingTagKeys((prev) => ({ ...prev, [key]: true }))
               setTagInputDrafts((prev) => ({ ...prev, [key]: val }))
-              const parsed = parseTagListInput(val)
-              onUpdateFrontmatterField(key, parsed)
+              onUpdateFrontmatterField(key, mergeTagInput(currentTags, val))
               setOpenTagsKey(key)
             }}
             onBlur={() => {
@@ -937,12 +935,28 @@ export const FrontmatterPropertiesPanel: React.FC<FrontmatterPropertiesPanelProp
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
-        {!frontmatter && (
-          <div className="text-[11px] text-muted bg-panel border border-subtle rounded-sm p-2">
-            No YAML frontmatter in this document yet. Type in any field below to create it automatically.
+        {frontmatterError ? (
+          <div
+            role="alert"
+            data-testid="frontmatter-invalid-yaml"
+            className="text-[11px] text-danger bg-panel border border-subtle rounded-sm p-2 select-text"
+          >
+            The frontmatter isn&apos;t valid YAML ({frontmatterError}). Fix it in the source to edit
+            properties here.
           </div>
+        ) : (
+          !frontmatter && (
+            <div className="text-[11px] text-muted bg-panel border border-subtle rounded-sm p-2">
+              No YAML frontmatter in this document yet. Type in any field below to create it automatically.
+            </div>
+          )
         )}
 
+        {/* Read-only while the YAML is invalid, so an edit can't replace the user's block */}
+        <fieldset
+          disabled={Boolean(frontmatterError)}
+          className="min-w-0 m-0 p-0 border-0 space-y-3 disabled:opacity-60"
+        >
         {allKeys.map((key) => {
           const propDef = getPropertyDefinition(key)
           const rawVal = frontmatter?.[key]
@@ -1139,6 +1153,7 @@ export const FrontmatterPropertiesPanel: React.FC<FrontmatterPropertiesPanelProp
             <span>Global custom property (add to all frontmatter pages)</span>
           </label>
         </div>
+        </fieldset>
       </div>
     </aside>
   )

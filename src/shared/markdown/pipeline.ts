@@ -12,6 +12,14 @@ import yaml from 'yaml'
 import { highlightCodeToHtml } from './syntax-highlight'
 import { renderUntitledIconToSvgHtml } from '../icons/untitled-icon-svg'
 import { decodeCharacterReferences } from './character-references'
+import {
+  classifyMarkdownLines,
+  createFenceTracker,
+  parseAtxHeadingLine,
+  splitTableRow,
+  THEMATIC_BREAK,
+  trimmedEndLength
+} from './code-regions'
 
 export { decodeCharacterReferences }
 
@@ -58,55 +66,220 @@ export function isSafeUrl(url: string): boolean {
   return true
 }
 
+const FRONTMATTER_BLOCK = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/
+
+function firstLine(text: string): string {
+  return text.split('\n')[0].trim()
+}
+
 export function extractFrontmatter(markdown: string): {
   frontmatter: Record<string, unknown> | null
   frontmatterRaw: string | null
+  /** Set when a frontmatter block exists but isn't a valid YAML mapping. */
+  frontmatterError?: string
   body: string
 } {
-  const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/)
+  const match = markdown.match(FRONTMATTER_BLOCK)
   if (!match) {
     return { frontmatter: null, frontmatterRaw: null, body: markdown }
   }
   const raw = match[1]
   const body = markdown.slice(match[0].length)
+  const doc = yaml.parseDocument(raw)
+  if (doc.errors.length > 0) {
+    return { frontmatter: null, frontmatterRaw: raw, frontmatterError: firstLine(doc.errors[0].message), body }
+  }
+  let parsed: unknown
   try {
-    const parsed = yaml.parse(raw)
+    parsed = doc.toJS()
+  } catch (err) {
+    return { frontmatter: null, frontmatterRaw: raw, frontmatterError: firstLine(String(err)), body }
+  }
+  if (parsed === null || parsed === undefined) {
+    return { frontmatter: {}, frontmatterRaw: raw, body }
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
     return {
-      frontmatter: typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {},
+      frontmatter: {},
       frontmatterRaw: raw,
+      frontmatterError: 'it is not a list of "key: value" properties',
       body
     }
-  } catch {
-    return { frontmatter: null, frontmatterRaw: raw, body }
   }
+  return { frontmatter: parsed as Record<string, unknown>, frontmatterRaw: raw, body }
 }
 
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime()
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return Number.isNaN(a) && Number.isNaN(b)
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const aKeys = Object.keys(a as Record<string, unknown>)
+  const bKeys = Object.keys(b as Record<string, unknown>)
+  if (aKeys.length !== bKeys.length) return false
+  return aKeys.every((k) =>
+    valuesEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
+  )
+}
+
+function serializeFrontmatterPair(key: string, value: unknown, eol: string): string {
+  return yaml
+    .stringify({ [key]: value }, { lineWidth: 0 })
+    .replace(/\n+$/, '')
+    .split('\n')
+    .join(eol)
+}
+
+/**
+ * Applies the changed, added and removed keys to the raw YAML text and leaves every other byte
+ * (comments, quoting, number formats, line endings) as it was. Returns null when the block can't
+ * be edited that way (not a block mapping, or the result wouldn't parse back to `updatedFields`).
+ */
+function spliceFrontmatterFields(
+  raw: string,
+  current: Record<string, unknown>,
+  updatedFields: Record<string, unknown>,
+  eol: string
+): string | null {
+  const doc = yaml.parseDocument(raw)
+  const contents = doc.contents
+  const edits: Array<{ start: number; end: number; text: string }> = []
+  const additions: string[] = []
+
+  const pairRanges = new Map<string, { start: number; end: number; lineEnd: number }>()
+  if (contents !== null) {
+    if (!yaml.isMap(contents) || contents.flow) return null
+    for (const pair of contents.items) {
+      if (!yaml.isScalar(pair.key) || !pair.key.range) return null
+      const key = String(pair.key.value)
+      const start = pair.key.range[0]
+      const lineStart = raw.lastIndexOf('\n', start - 1) + 1
+      if (raw.slice(lineStart, start).trim() !== '') return null
+      let end = pair.key.range[1]
+      const valueRange = (pair.value as { range?: [number, number, number] } | null)?.range
+      if (valueRange) end = Math.max(end, valueRange[1])
+      while (end > start && (raw[end - 1] === '\n' || raw[end - 1] === '\r')) end--
+      let lineEnd = raw.indexOf('\n', end)
+      if (lineEnd === -1) lineEnd = raw.length
+      if (lineEnd > end && raw[lineEnd - 1] === '\r') lineEnd--
+      pairRanges.set(key, { start: lineStart, end, lineEnd })
+    }
+  }
+
+  for (const [key, value] of Object.entries(updatedFields)) {
+    if (value === undefined) continue
+    const range = pairRanges.get(key)
+    if (!range) {
+      additions.push(serializeFrontmatterPair(key, value, eol))
+      continue
+    }
+    if (Object.prototype.hasOwnProperty.call(current, key) && valuesEqual(current[key], value)) {
+      continue
+    }
+    const text = serializeFrontmatterPair(key, value, eol)
+    const trailing = raw.slice(range.end, range.lineEnd)
+    const keepComment = !text.includes('\n') && /^\s+#/.test(trailing)
+    edits.push({ start: range.start, end: range.lineEnd, text: keepComment ? text + trailing : text })
+  }
+  for (const [key, range] of pairRanges) {
+    if (Object.prototype.hasOwnProperty.call(updatedFields, key) && updatedFields[key] !== undefined) {
+      continue
+    }
+    // Remove the whole line(s) of the pair, including the line break after it.
+    let start = range.start
+    let end = range.lineEnd
+    if (raw[end] === '\r') end++
+    if (raw[end] === '\n') end++
+    if (end >= raw.length) {
+      // Last line of the block: drop the line break before it instead (the block's closing
+      // `---` supplies its own)
+      if (raw[start - 1] === '\n') start--
+      if (raw[start - 1] === '\r') start--
+    }
+    edits.push({ start, end, text: '' })
+  }
+
+  let next = raw
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    next = next.slice(0, edit.start) + edit.text + next.slice(edit.end)
+  }
+  if (additions.length > 0) {
+    const separator = next.length === 0 || next.endsWith('\n') ? '' : eol
+    next = `${next}${separator}${additions.join(eol)}`
+  }
+
+  const check = yaml.parseDocument(next)
+  if (check.errors.length > 0) return null
+  const expected = Object.fromEntries(
+    Object.entries(updatedFields).filter(([, value]) => value !== undefined)
+  )
+  const actual = (check.toJS() ?? {}) as Record<string, unknown>
+  const normalizedExpected = yaml.parse(yaml.stringify(expected)) ?? {}
+  return valuesEqual(actual, normalizedExpected) ? next : null
+}
+
+/**
+ * Writes `updatedFields` (the complete new set of properties) into the document's frontmatter.
+ * Only the keys that changed, were added or were removed are rewritten; everything else stays
+ * byte for byte. A frontmatter block that isn't valid YAML is never touched: the document is
+ * returned unchanged (the properties panel tells the user to fix it in the source).
+ */
 export function updateFrontmatterInMarkdown(
   markdown: string,
   updatedFields: Record<string, unknown>
 ): string {
-  const { body } = extractFrontmatter(markdown)
-  const serializedYaml = yaml.stringify(updatedFields).trimEnd()
-  return `---\n${serializedYaml}\n---\n${body.startsWith('\n') ? body.slice(1) : body}`
+  const eol = markdown.includes('\r\n') ? '\r\n' : '\n'
+  const match = markdown.match(FRONTMATTER_BLOCK)
+  if (!match) {
+    const serializedYaml = yaml.stringify(updatedFields, { lineWidth: 0 }).trimEnd().split('\n').join(eol)
+    const body = markdown.startsWith('\n') ? markdown.slice(1) : markdown
+    return `---${eol}${serializedYaml}${eol}---${eol}${body}`
+  }
+  const { frontmatter, frontmatterError } = extractFrontmatter(markdown)
+  if (!frontmatter || frontmatterError) return markdown
+
+  const raw = match[1]
+  const rawStart = markdown.indexOf('\n') + 1
+  let nextRaw = spliceFrontmatterFields(raw, frontmatter, updatedFields, eol)
+  if (nextRaw === null) {
+    // Fallback for unusual layouts: still keep comments and formatting where the library can.
+    const doc = yaml.parseDocument(raw)
+    for (const key of Object.keys(frontmatter)) {
+      if (updatedFields[key] === undefined) doc.delete(key)
+    }
+    for (const [key, value] of Object.entries(updatedFields)) {
+      if (value !== undefined && !valuesEqual(frontmatter[key], value)) doc.set(key, value)
+    }
+    nextRaw = doc.toString({ lineWidth: 0 }).replace(/\n+$/, '').split(/\r?\n/).join(eol)
+  }
+  return markdown.slice(0, rawStart) + nextRaw + markdown.slice(rawStart + raw.length)
+}
+
+/** Number of lines taken by a leading frontmatter block (0 when there is none). */
+function frontmatterLineCount(markdown: string, totalLines: number): number {
+  const match = markdown.match(FRONTMATTER_BLOCK)
+  if (!match) return 0
+  if (!match[2]) return totalLines
+  let count = 0
+  for (let i = 0; i < match[0].length; i++) if (match[0][i] === '\n') count++
+  return count
 }
 
 export function extractHeadings(markdown: string): HeadingItem[] {
   const lines = markdown.split(/\r?\n/)
   const headings: HeadingItem[] = []
-  let inCodeFence = false
+  const fence = createFenceTracker()
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = frontmatterLineCount(markdown, lines.length); i < lines.length; i++) {
     const line = lines[i]
-    if (/^\s*```/.test(line)) {
-      inCodeFence = !inCodeFence
-      continue
-    }
-    if (inCodeFence) continue
+    if (fence.update(line) !== 'outside') continue
 
-    const m = line.match(/^(#{1,6})\s+(.+?)\s*$/)
+    const m = parseAtxHeadingLine(line)
     if (m) {
-      const depth = m[1].length
-      const text = m[2].replace(/[#*`~[\]]/g, '').trim()
+      const depth = m.depth
+      const text = m.content.replace(/[#*`~[\]]/g, '').trim()
       const id = text
         .toLowerCase()
         .replace(/[^\w\s-]/g, '')
@@ -125,15 +298,11 @@ export function extractHeadings(markdown: string): HeadingItem[] {
 export function extractWikiLinks(markdown: string): WikiLinkOccurrence[] {
   const lines = markdown.split(/\r?\n/)
   const results: WikiLinkOccurrence[] = []
-  let inCodeFence = false
+  const fence = createFenceTracker()
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (/^\s*```/.test(line)) {
-      inCodeFence = !inCodeFence
-      continue
-    }
-    if (inCodeFence) continue
+    if (fence.update(line) !== 'outside') continue
 
     const regex = /\[\[([^[\]|]+)(?:\|([^[\]]+))?\]\]/g
     let match: RegExpExecArray | null
@@ -157,7 +326,8 @@ export function extractWikiLinks(markdown: string): WikiLinkOccurrence[] {
 export function extractLocalAssetReferences(markdown: string): LocalAssetReference[] {
   const results: LocalAssetReference[] = []
   const seen = new Set<string>()
-  const mdImageOrLink = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+  // `[^\][]` / `[^)\s[\]]` keep each match attempt from rescanning the rest of a long line.
+  const mdImageOrLink = /!?\[[^\][]*\]\(([^)\s[\]]+)(?:\s+"[^"]*")?\)/g
   let m: RegExpExecArray | null
   while ((m = mdImageOrLink.exec(markdown)) !== null) {
     const rawUrl = m[1].trim()
@@ -290,16 +460,18 @@ function preprocessExtensions(
   const outLines: string[] = []
 
   let i = 0
-  let activeFenceTicks = 0
+  // Backtick and tilde fences, closed only by a matching fence, so nothing inside is transformed
+  const fence = createFenceTracker()
   while (i < lines.length) {
     const line = lines[i]
 
-    // Detect Mermaid code fence (only when not inside an outer 4+ backtick fence)
-    if (activeFenceTicks === 0 && /^\s*```mermaid\s*$/i.test(line)) {
+    // Detect Mermaid code fence (only when not inside another fence)
+    if (!fence.inFence && /^\s*```mermaid\s*$/i.test(line)) {
       const startLine = i + 1
+      fence.update(line)
       i++
       const codeLines: string[] = []
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+      while (i < lines.length && fence.update(lines[i]) !== 'close') {
         codeLines.push(lines[i])
         i++
       }
@@ -315,7 +487,7 @@ function preprocessExtensions(
 
     // Detect Notion-style Bookmark Card block: :::bookmark [url] ... :::
     const bookmarkHeaderMatch =
-      activeFenceTicks === 0
+      !fence.inFence
         ? line.match(/^\s*:::bookmark(?:\s+(https?:\/\/\S+))?\s*$/i)
         : null
     if (bookmarkHeaderMatch) {
@@ -350,21 +522,8 @@ function preprocessExtensions(
       continue
     }
 
-    // Track non-mermaid fenced code blocks (supporting 3, 4, or more backticks) so we don't transform syntax inside code blocks
-    const fenceLineMatch = line.match(/^\s*(`{3,})([\w-]*)\s*$/)
-    if (fenceLineMatch) {
-      const ticks = fenceLineMatch[1].length
-      if (activeFenceTicks === 0) {
-        activeFenceTicks = ticks
-      } else if (ticks >= activeFenceTicks && !fenceLineMatch[2]) {
-        activeFenceTicks = 0
-      }
-      outLines.push(line)
-      i++
-      continue
-    }
-
-    if (activeFenceTicks > 0) {
+    // Fence delimiters and everything inside a fence stay exactly as written
+    if (fence.update(line) !== 'outside') {
       outLines.push(line)
       i++
       continue
@@ -680,10 +839,8 @@ export function formatMarkdownTable(rawTable: string): string {
     .filter(Boolean)
   if (lines.length < 2) return rawTable
 
-  const rows = lines.map((line) => {
-    const trimmed = line.replace(/^\|/, '').replace(/\|$/, '')
-    return trimmed.split('|').map((cell) => cell.trim())
-  })
+  // Escaped pipes (`\|`) and pipes inside code spans stay in their cell
+  const rows = lines.map((line) => splitTableRow(line))
 
   const colCount = Math.max(...rows.map((r) => r.length))
   const colWidths = new Array(colCount).fill(3)
@@ -724,33 +881,24 @@ export function formatMarkdownTable(rawTable: string): string {
     .join('\n')
 }
 
+function lineEndingOf(markdown: string): string {
+  return markdown.includes('\r\n') ? '\r\n' : '\n'
+}
+
 export function formatAllTablesInMarkdown(markdown: string): string {
+  const eol = lineEndingOf(markdown)
   const lines = markdown.split(/\r?\n/)
+  const kinds = classifyMarkdownLines(lines)
   const out: string[] = []
-  let inCodeFence = false
+  const isRow = (idx: number) =>
+    kinds[idx] === 'text' && lines[idx].trim().startsWith('|') && lines[idx].trim().endsWith('|')
   let i = 0
 
   while (i < lines.length) {
     const line = lines[i]
-    if (/^\s*```/.test(line)) {
-      inCodeFence = !inCodeFence
-      out.push(line)
-      i++
-      continue
-    }
-    if (
-      !inCodeFence &&
-      line.trim().startsWith('|') &&
-      line.trim().endsWith('|') &&
-      i + 1 < lines.length &&
-      lines[i + 1].trim().startsWith('|')
-    ) {
+    if (isRow(i) && i + 1 < lines.length && kinds[i + 1] === 'text' && lines[i + 1].trim().startsWith('|')) {
       const tableLines: string[] = []
-      while (
-        i < lines.length &&
-        lines[i].trim().startsWith('|') &&
-        lines[i].trim().endsWith('|')
-      ) {
+      while (i < lines.length && isRow(i)) {
         tableLines.push(lines[i])
         i++
       }
@@ -761,37 +909,51 @@ export function formatAllTablesInMarkdown(markdown: string): string {
     i++
   }
 
-  return out.join('\n')
+  return out.join(eol)
+}
+
+
+/** `#   Heading  ##` -> `# Heading`, without regexes that backtrack on long lines. */
+function normalizeAtxHeading(line: string): string {
+  const heading = parseAtxHeadingLine(line)
+  if (!heading) return line
+  let text = heading.content
+  let end = text.length
+  while (end > 0 && text[end - 1] === '#') end--
+  if (end < text.length && end > 0 && /\s/.test(text[end - 1])) {
+    text = text.slice(0, end).trimEnd()
+  }
+  return `${'#'.repeat(heading.depth)} ${text}`
 }
 
 export function formatMarkdownDocument(markdown: string): string {
+  const eol = lineEndingOf(markdown)
   // Preserve YAML frontmatter untouched
   const fmMatch = markdown.match(/^(---\r?\n[\s\S]*?\r?\n---\r?\n?)/)
-  const fmPrefix = fmMatch ? fmMatch[1].replace(/\r\n/g, '\n') : ''
+  const fmPrefix = fmMatch ? fmMatch[1] : ''
   const rawBody = fmMatch ? markdown.slice(fmMatch[1].length) : markdown
 
   // First align all GFM tables
   const tableFormatted = formatAllTablesInMarkdown(rawBody)
   const lines = tableFormatted.split(/\r?\n/)
+  const kinds = classifyMarkdownLines(lines)
   const out: string[] = []
-  let inCodeFence = false
   let blankCount = 0
 
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i]
-    if (/^\s*```/.test(line)) {
-      inCodeFence = !inCodeFence
+    if (kinds[i] !== 'text') {
+      // Code is never edited; only trailing whitespace on a fence delimiter line is dropped.
+      out.push(kinds[i] === 'fence-delimiter' ? line.slice(0, trimmedEndLength(line)) : line)
       blankCount = 0
-      out.push(line.trimEnd())
-      continue
-    }
-    if (inCodeFence) {
-      out.push(line)
       continue
     }
 
-    // Trim trailing spaces (preserve 2-space hard line break only if followed by text)
-    line = line.replace(/[ \t]+$/, '')
+    // Trim trailing whitespace, but keep a two-space hard line break followed by more text
+    const end = trimmedEndLength(line)
+    const nextIsText = i + 1 < lines.length && kinds[i + 1] === 'text' && lines[i + 1].trim() !== ''
+    const isHardBreak = end > 0 && line.endsWith('  ') && nextIsText && !line.slice(end).includes('\t')
+    if (!isHardBreak) line = line.slice(0, end)
 
     if (line.length === 0) {
       blankCount++
@@ -802,11 +964,13 @@ export function formatMarkdownDocument(markdown: string): string {
     }
     blankCount = 0
 
-    // Normalize ATX heading spacing: `#   Heading` -> `# Heading`
-    const headingMatch = line.match(/^(#{1,6})\s+(.+?)(?:\s+#+)?$/)
-    if (headingMatch) {
-      line = `${headingMatch[1]} ${headingMatch[2].trim()}`
+    if (THEMATIC_BREAK.test(line)) {
+      out.push(line)
+      continue
     }
+
+    // Normalize ATX heading spacing: `#   Heading` -> `# Heading`
+    line = normalizeAtxHeading(line)
 
     // Standardize unordered list markers (`* item` or `+ item` -> `- item`)
     const listMatch = line.match(/^(\s*)[*+]\s+(.+)$/)
@@ -820,9 +984,57 @@ export function formatMarkdownDocument(markdown: string): string {
     out.push(line)
   }
 
-  const cleanedBody = out.join('\n').trim()
+  let first = 0
+  while (first < out.length && out[first] === '') first++
+  const kept = out.slice(first)
+  // Leading spaces of an opening paragraph are insignificant; code keeps its indentation.
+  const firstContentLine = lines.findIndex((l) => l.trim() !== '')
+  if (kept.length > 0 && firstContentLine !== -1 && kinds[firstContentLine] === 'text') {
+    kept[0] = kept[0].trimStart()
+  }
+  while (kept.length > 0 && kept[kept.length - 1] === '') kept.pop()
+  const cleanedBody = kept.join(eol)
   if (!cleanedBody && !fmPrefix) return ''
-  return `${fmPrefix}${cleanedBody}\n`
+  return `${fmPrefix}${cleanedBody}${eol}`
+}
+
+/**
+ * `<img src="…" alt="…">` -> `![alt](src)` (alt kept only when it comes after src, as before).
+ * Scans with indexOf instead of a backtracking regex, so a long run of unclosed tags stays linear.
+ */
+function convertImgTagsToMarkdown(html: string): string {
+  const lower = html.toLowerCase()
+  let out = ''
+  let pos = 0
+  for (;;) {
+    let start = lower.indexOf('<img', pos)
+    while (start !== -1 && /[a-z0-9_]/i.test(lower[start + 4] ?? '')) {
+      start = lower.indexOf('<img', start + 4)
+    }
+    if (start === -1) break
+    const end = html.indexOf('>', start)
+    if (end === -1) break
+    const tag = html.slice(start, end + 1)
+    const srcMatches = Array.from(tag.matchAll(/src=["']([^"']+)["']/gi))
+    if (srcMatches.length === 0) {
+      out += html.slice(pos, end + 1)
+      pos = end + 1
+      continue
+    }
+    let replacement = ''
+    for (let k = srcMatches.length - 1; k >= 0 && !replacement; k--) {
+      const src = srcMatches[k]
+      const after = tag.slice((src.index ?? 0) + src[0].length)
+      const altMatches = Array.from(after.matchAll(/alt=["']([^"']*)["']/gi))
+      if (altMatches.length > 0) {
+        replacement = `![${altMatches[altMatches.length - 1][1]}](${src[1]})`
+      }
+    }
+    if (!replacement) replacement = `![](${srcMatches[srcMatches.length - 1][1]})`
+    out += html.slice(pos, start) + replacement
+    pos = end + 1
+  }
+  return out + html.slice(pos)
 }
 
 export function convertHtmlToMarkdown(html: string): string {
@@ -887,8 +1099,8 @@ export function convertHtmlToMarkdown(html: string): string {
     .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
     .replace(/<kbd\b[^>]*>([\s\S]*?)<\/kbd>/gi, '<kbd>$1</kbd>')
     .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '[$2]($1)')
-    .replace(/<img\b[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*\/?>/gi, '![$2]($1)')
-    .replace(/<img\b[^>]*src=["']([^"']+)["'][^>]*\/?>/gi, '![]($1)')
+  md = convertImgTagsToMarkdown(md)
+  md = md
     .replace(/<hr\b[^>]*\/?>/gi, '\n\n---\n\n')
     .replace(/<br\b[^>]*\/?>/gi, '\n')
     .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {

@@ -79,6 +79,33 @@ export function parseTagListInput(rawInput: string): string[] {
   return deduped
 }
 
+function tagKey(tag: string): string {
+  return stripTagHash(tag).toLowerCase()
+}
+
+function pushUniqueTag(list: string[], tag: string): void {
+  if (tag && !list.some((existing) => tagKey(existing) === tagKey(tag))) list.push(tag)
+}
+
+/**
+ * Turns the text of a tag field back into a tag list. Comma-separated parts that are one of the
+ * `existingTags` exactly are kept verbatim (so `machine learning` or `c#` aren't re-split or given
+ * a `#`); only newly typed parts are normalized with `parseTagListInput`.
+ */
+export function mergeTagInput(existingTags: string[], rawInput: string): string[] {
+  const out: string[] = []
+  for (const part of rawInput.split(',')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    if (existingTags.includes(trimmed)) {
+      pushUniqueTag(out, trimmed)
+      continue
+    }
+    for (const parsed of parseTagListInput(trimmed)) pushUniqueTag(out, parsed)
+  }
+  return out
+}
+
 /**
  * Returns the active filter query (without leading `#`) when the user is actively typing
  * an incomplete trailing tag token (e.g. `#sec` -> `sec`, `#tag1, #sec` -> `sec`).
@@ -108,7 +135,7 @@ export function completeOrAppendTagInInput(params: {
 }): { tags: string[]; formattedInput: string } {
   const targetTag = formatTagWithHash(params.selectedTag)
   if (!targetTag) {
-    const fallback = params.currentTags.map(formatTagWithHash).filter(Boolean)
+    const fallback = params.currentTags.filter((t) => String(t ?? '').trim())
     return { tags: fallback, formattedInput: fallback.join(', ') }
   }
 
@@ -118,20 +145,14 @@ export function completeOrAppendTagInInput(params: {
     !/[\s,]$/.test(params.rawInput)
 
   if (hasIncompleteTrailingToken) {
-    const rawTokens = params.rawInput
-      .trim()
-      .split(/(?=#)|[\s,]+/)
-      .filter((t) => t.trim().length > 0)
-    const prefixTokens = rawTokens
-      .slice(0, -1)
-      .map((t) => formatTagWithHash(t))
-      .filter(Boolean)
+    // Drop the partly typed last token; everything before it keeps existing tags verbatim
+    const input = params.rawInput.trimEnd()
+    let tokenStart = input.length
+    while (tokenStart > 0 && !/[\s,#]/.test(input[tokenStart - 1])) tokenStart--
+    if (tokenStart > 0 && input[tokenStart - 1] === '#') tokenStart--
+    const prefixTokens = mergeTagInput(params.currentTags, input.slice(0, tokenStart))
     const nextTags: string[] = []
-    for (const tok of [...prefixTokens, targetTag]) {
-      if (!nextTags.some((existing) => existing.toLowerCase() === tok.toLowerCase())) {
-        nextTags.push(tok)
-      }
-    }
+    for (const tok of [...prefixTokens, targetTag]) pushUniqueTag(nextTags, tok)
     return {
       tags: nextTags,
       formattedInput: nextTags.join(', ')
@@ -140,15 +161,11 @@ export function completeOrAppendTagInInput(params: {
 
   const baseSource =
     params.currentTags.length > 0
-      ? params.currentTags.map((t) => formatTagWithHash(t)).filter(Boolean)
+      ? params.currentTags.filter((t) => String(t ?? '').trim())
       : parseTagListInput(params.rawInput)
 
   const nextTags: string[] = []
-  for (const tok of [...baseSource, targetTag]) {
-    if (!nextTags.some((existing) => existing.toLowerCase() === tok.toLowerCase())) {
-      nextTags.push(tok)
-    }
-  }
+  for (const tok of [...baseSource, targetTag]) pushUniqueTag(nextTags, tok)
 
   return {
     tags: nextTags,

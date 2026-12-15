@@ -2450,7 +2450,7 @@ export const App: React.FC = () => {
 
   const parsedFrontmatter = useMemo(() => {
     if (!activeTab || activeTab.relativePath.toLowerCase().endsWith('.svg')) {
-      return { frontmatter: null, body: '' }
+      return { frontmatter: null, frontmatterError: undefined, body: '' }
     }
     return extractFrontmatter(activeTab.content)
   }, [activeTab?.content, activeTab?.relativePath])
@@ -4638,7 +4638,11 @@ export const App: React.FC = () => {
                           ) {
                             nextFm.title = newBaseTitle
                           }
-                          nextDocContent = updateFrontmatterInMarkdown(updatedBody, nextFm)
+                          nextDocContent = updateFrontmatterInMarkdown(
+                            currentDocContent.slice(0, currentDocContent.length - body.length) +
+                              updatedBody,
+                            nextFm
+                          )
                         } else {
                           nextDocContent = updatedBody
                         }
@@ -4684,7 +4688,8 @@ export const App: React.FC = () => {
                       const refactored = refactorWikiLinksOnRename(
                         sourceContent,
                         oldRelativePath,
-                        newRelativePath
+                        newRelativePath,
+                        { sourceRootId: doc.rootId, renamedRootId: rootId, documents: workspaceMarkdownDocs }
                       )
                       if (refactored.changed) {
                         if (isRenamedDoc) {
@@ -5499,6 +5504,7 @@ export const App: React.FC = () => {
                     <FrontmatterPropertiesPanel
                       activeTabKey={activeTab?.key || null}
                       frontmatter={parsedFrontmatter.frontmatter}
+                      frontmatterError={parsedFrontmatter.frontmatterError}
                       allDocumentContents={[
                         ...tabs.map((t) => t.content),
                         ...secondaryTabs.map((t) => t.content)

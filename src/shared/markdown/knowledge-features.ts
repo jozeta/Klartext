@@ -4,6 +4,14 @@ import {
   formatAllTablesInMarkdown
 } from './pipeline'
 import { parseTagListInput } from './dynamic-workspace'
+import {
+  createFenceTracker,
+  findInlineCodeRanges,
+  maskRanges,
+  parseAtxHeadingLine,
+  splitTableRow,
+  tableCellSeparatorOffsets
+} from './code-regions'
 
 export interface WorkspaceDocEntry {
   rootId: string
@@ -16,8 +24,7 @@ export interface WorkspaceDocEntry {
 }
 
 function parseGfmTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
-  return trimmed.split('|').map((cell) => cell.trim())
+  return splitTableRow(line)
 }
 
 // ============================================================================
@@ -306,10 +313,10 @@ export function extractHeadingSectionFromMarkdown(
   const capturedLines: string[] = []
 
   for (const line of lines) {
-    const m = line.match(/^(#{1,6})\s+(.+?)\s*$/)
+    const m = parseAtxHeadingLine(line)
     if (m) {
-      const depth = m[1].length
-      const headingText = m[2].replace(/[#*`~[\]]/g, '').trim().toLowerCase()
+      const depth = m.depth
+      const headingText = m.content.replace(/[#*`~[\]]/g, '').trim().toLowerCase()
       if (!capturing) {
         if (headingText === targetLower || headingText.includes(targetLower)) {
           capturing = true
@@ -338,16 +345,11 @@ export function resolveTransclusionsInMarkdown(
 
   // Replace ![[Target]] or ![[Target#Heading]] or ![[Target|Alias]] outside code fences
   const lines = markdown.split(/\r?\n/)
-  let inCodeFence = false
+  const fence = createFenceTracker()
   const outLines: string[] = []
 
   for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inCodeFence = !inCodeFence
-      outLines.push(line)
-      continue
-    }
-    if (inCodeFence || !line.includes('![[')) {
+    if (fence.update(line) !== 'outside' || !line.includes('![[')) {
       outLines.push(line)
       continue
     }
@@ -425,6 +427,21 @@ export interface UnlinkedMentionItem {
   matchedTitle: string
 }
 
+/**
+ * Blanks out code spans, existing [[...]] links and [text](url) links (same length, so offsets stay
+ * valid) before searching a line for an unlinked mention.
+ */
+function maskLinksAndCode(line: string): string {
+  return maskRanges(line, findInlineCodeRanges(line))
+    .replace(/!?\[\[[^\]]*\]\]/g, (m) => ' '.repeat(m.length))
+    .replace(/!?\[[^\]]*\]\([^)]*\)/g, (m) => ' '.repeat(m.length))
+}
+
+/** Splits on `\n` and keeps each line's `\r`, so joining with `\n` restores CRLF files exactly. */
+function splitKeepingLineEndings(content: string): string[] {
+  return content.split('\n')
+}
+
 export function findUnlinkedMentions(params: {
   activeDocTitle: string
   activeRootId: string
@@ -448,7 +465,7 @@ export function findUnlinkedMentions(params: {
 
     const lines = doc.content.split(/\r?\n/)
     let inFrontmatter = false
-    let inCodeFence = false
+    const fence = createFenceTracker()
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
@@ -460,18 +477,9 @@ export function findUnlinkedMentions(params: {
         if (line.trim() === '---') inFrontmatter = false
         continue
       }
-      if (/^\s*```/.test(line)) {
-        inCodeFence = !inCodeFence
-        continue
-      }
-      if (inCodeFence) continue
+      if (fence.update(line) !== 'outside') continue
 
-      // Strip existing [[...]] and [text](url) from the line before testing for unlinked mention
-      const strippedLine = line
-        .replace(/!?\[\[[^\]]*\]\]/g, (m) => ' '.repeat(m.length))
-        .replace(/!?\[[^\]]*\]\([^)]*\)/g, (m) => ' '.repeat(m.length))
-
-      const match = wordBoundaryRegex.exec(strippedLine)
+      const match = wordBoundaryRegex.exec(maskLinksAndCode(line))
       if (match) {
         results.push({
           sourceRootId: doc.rootId,
@@ -495,56 +503,156 @@ export function linkUnlinkedMentionInContent(
 ): string {
   const cleanTitle = targetDocTitle.replace(/\.(md|markdown)$/i, '').trim()
   if (!cleanTitle) return content
-  const lines = content.split(/\r?\n/)
+  const lines = splitKeepingLineEndings(content)
   const idx = lineNumber1Based - 1
   if (idx < 0 || idx >= lines.length) return content
 
   const escaped = cleanTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // Replace first plain-text occurrence not already inside [[...]]
+  // Link the first occurrence outside code spans and existing links (the one findUnlinkedMentions saw)
   const line = lines[idx]
-  const regex = new RegExp(`(?<!\\[\\[)\\b(${escaped})\\b(?!\\]\\])`, 'i')
-  lines[idx] = line.replace(regex, `[[${cleanTitle}]]`)
+  const match = new RegExp(`\\b(${escaped})\\b`, 'i').exec(maskLinksAndCode(line))
+  if (!match) return content
+  lines[idx] = `${line.slice(0, match.index)}[[${cleanTitle}]]${line.slice(match.index + match[0].length)}`
   return lines.join('\n')
 }
 
+export interface WikiLinkResolvableDoc {
+  rootId: string
+  rootName: string
+  relativePath: string
+}
+
+function stripMarkdownExtension(path: string): string {
+  return path.replace(/\.(md|markdown)$/i, '')
+}
+
+function baseNameOf(path: string): string {
+  return path.split('/').pop() || path
+}
+
+/**
+ * Resolves a wikilink target (`Note`, `folder/Note`, `Note.md`, `Root:Note`; heading and alias
+ * already removed) to a document, with the rules the app uses to open links: an explicit
+ * `Root:` prefix limits the search to that root; a root-relative path match wins over a
+ * file-name match; the linking document's own root is searched before the other roots.
+ */
+export function resolveWikiLinkTarget<T extends WikiLinkResolvableDoc>(
+  rawTarget: string,
+  sourceRootId: string,
+  documents: T[]
+): T | null {
+  let target = rawTarget.trim()
+  let candidates = documents
+  const colonIdx = target.indexOf(':')
+  if (colonIdx > 0) {
+    const rootName = target.slice(0, colonIdx).trim().toLowerCase()
+    candidates = documents.filter((d) => d.rootName.toLowerCase() === rootName)
+    if (candidates.length === 0) return null
+    target = target.slice(colonIdx + 1).trim()
+  }
+  const wanted = stripMarkdownExtension(target.replace(/^\.\//, '')).toLowerCase()
+  if (!wanted) return null
+  const ordered = [
+    ...candidates.filter((d) => d.rootId === sourceRootId),
+    ...candidates.filter((d) => d.rootId !== sourceRootId)
+  ]
+  const byPath = ordered.find((d) => stripMarkdownExtension(d.relativePath).toLowerCase() === wanted)
+  if (byPath) return byPath
+  if (wanted.includes('/')) return null
+  return (
+    ordered.find((d) => stripMarkdownExtension(baseNameOf(d.relativePath)).toLowerCase() === wanted) ||
+    null
+  )
+}
+
+export interface WikiLinkRenameContext {
+  /** Root of the document whose content is being rewritten. */
+  sourceRootId: string
+  /** Root that contains the renamed file. */
+  renamedRootId: string
+  /** Workspace documents as they were before the rename (including the old path). */
+  documents: WikiLinkResolvableDoc[]
+}
+
+/**
+ * Rewrites [[links]] and ![[embeds]] that point at a renamed note. Links in fenced or inline code
+ * are left alone. With `context`, only links that resolve to the renamed file are rewritten (a
+ * same-named note elsewhere, or a link into another root, is untouched); without it, links are
+ * matched by file name or path.
+ */
 export function refactorWikiLinksOnRename(
   content: string,
   oldRelativePath: string,
-  newRelativePath: string
+  newRelativePath: string,
+  context?: WikiLinkRenameContext
 ): { nextContent: string; changed: boolean } {
-  const oldBase = (oldRelativePath.split('/').pop() || oldRelativePath).replace(
-    /\.(md|markdown)$/i,
-    ''
-  )
-  const newBase = (newRelativePath.split('/').pop() || newRelativePath).replace(
-    /\.(md|markdown)$/i,
-    ''
-  )
-  if (!oldBase || !newBase || oldBase === newBase) {
+  const oldBase = stripMarkdownExtension(baseNameOf(oldRelativePath))
+  const newBase = stripMarkdownExtension(baseNameOf(newRelativePath))
+  if (!oldBase || !newBase || oldRelativePath === newRelativePath || (!context && oldBase === newBase)) {
     return { nextContent: content, changed: false }
   }
 
-  let changed = false
-  const nextContent = content.replace(
-    /(!?\[\[)([^[\]|#]+)(#[^[\]|]+)?(\|[^[\]]+)?(\]\])/g,
-    (full, open: string, rawTarget: string, hashPart = '', aliasPart = '', close: string) => {
-      const colonIdx = rawTarget.indexOf(':')
-      const rootPrefix = colonIdx > 0 ? `${rawTarget.slice(0, colonIdx + 1)}` : ''
-      const targetPart = (colonIdx > 0 ? rawTarget.slice(colonIdx + 1) : rawTarget).trim()
-      const targetBase = targetPart.replace(/\.(md|markdown)$/i, '')
-
-      if (
-        targetBase.toLowerCase() === oldBase.toLowerCase() ||
-        targetPart.toLowerCase() === oldRelativePath.toLowerCase()
-      ) {
-        changed = true
-        return `${open}${rootPrefix}${newBase}${hashPart}${aliasPart}${close}`
-      }
-      return full
-    }
+  const renamedDoc = context?.documents.find(
+    (d) => d.rootId === context.renamedRootId && d.relativePath === oldRelativePath
   )
+  const afterRename: WikiLinkResolvableDoc[] | null =
+    context && renamedDoc
+      ? context.documents.map((d) => (d === renamedDoc ? { ...d, relativePath: newRelativePath } : d))
+      : null
 
-  return { nextContent, changed }
+  const pointsAtRenamedFile = (rawTarget: string, targetPart: string): boolean => {
+    if (context && renamedDoc) {
+      return resolveWikiLinkTarget(rawTarget, context.sourceRootId, context.documents) === renamedDoc
+    }
+    return (
+      stripMarkdownExtension(targetPart).toLowerCase() === oldBase.toLowerCase() ||
+      targetPart.toLowerCase() === oldRelativePath.toLowerCase() ||
+      stripMarkdownExtension(targetPart).toLowerCase() ===
+        stripMarkdownExtension(oldRelativePath).toLowerCase()
+    )
+  }
+
+  const replacementTarget = (rootPrefix: string, targetPart: string): string => {
+    const keepExt = /\.(md|markdown)$/i.test(targetPart)
+    const asWritten = (path: string) => (keepExt ? path : stripMarkdownExtension(path))
+    const options = targetPart.includes('/')
+      ? [asWritten(newRelativePath)]
+      : [asWritten(baseNameOf(newRelativePath)), asWritten(newRelativePath)]
+    if (!context || !renamedDoc || !afterRename) return `${rootPrefix}${options[0]}`
+    for (const option of options) {
+      const resolved = resolveWikiLinkTarget(`${rootPrefix}${option}`, context.sourceRootId, afterRename)
+      if (resolved && resolved.rootId === renamedDoc.rootId && resolved.relativePath === newRelativePath) {
+        return `${rootPrefix}${option}`
+      }
+    }
+    return `${rootPrefix}${options[options.length - 1]}`
+  }
+
+  let changed = false
+  const fence = createFenceTracker()
+  const lines = content.split('\n')
+  const linkPattern = /(!?\[\[)([^[\]|#]+)(#[^[\]|]+)?(\|[^[\]]+)?(\]\])/g
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (fence.update(line.endsWith('\r') ? line.slice(0, -1) : line) !== 'outside') continue
+    if (!line.includes('[[')) continue
+    const codeRanges = findInlineCodeRanges(line)
+    lines[i] = line.replace(
+      linkPattern,
+      (full, open: string, rawTarget: string, hashPart = '', aliasPart = '', close: string, offset: number) => {
+        if (codeRanges.some(([start, end]) => offset < end && offset + full.length > start)) return full
+        const colonIdx = rawTarget.indexOf(':')
+        const rootPrefix = colonIdx > 0 ? rawTarget.slice(0, colonIdx + 1) : ''
+        const targetPart = (colonIdx > 0 ? rawTarget.slice(colonIdx + 1) : rawTarget).trim()
+        if (!pointsAtRenamedFile(rawTarget, targetPart)) return full
+        const next = `${open}${replacementTarget(rootPrefix, targetPart)}${hashPart}${aliasPart}${close}`
+        if (next !== full) changed = true
+        return next
+      }
+    )
+  }
+
+  return { nextContent: changed ? lines.join('\n') : content, changed }
 }
 
 // ============================================================================
@@ -617,10 +725,9 @@ export function detectMarkdownTableAtPosition(
   const colCount = Math.max(1, headerCells.length)
   const rowCount = endLine0 - startLine0 + 1
 
-  // Determine which column index the cursor is in by counting '|' before cursorColChar
-  const prefix = currentLine.slice(0, cursorColChar)
-  const pipeMatches = prefix.match(/\|/g)
-  const rawPipeCount = pipeMatches ? pipeMatches.length : 0
+  // Determine which column index the cursor is in by counting cell separators before cursorColChar
+  // (escaped `\|` and pipes inside code spans are cell text)
+  const rawPipeCount = tableCellSeparatorOffsets(currentLine).filter((o) => o < cursorColChar).length
   const startsWithPipe = currentLine.trimStart().startsWith('|')
   const cursorColIndex = Math.max(
     0,
@@ -718,7 +825,7 @@ export function manipulateMarkdownTable(
     ...rebuiltTableLines,
     ...lines.slice(detected.endLine0 + 1)
   ]
-  return formatAllTablesInMarkdown(updatedLines.join('\n'))
+  return formatAllTablesInMarkdown(updatedLines.join(markdown.includes('\r\n') ? '\r\n' : '\n'))
 }
 
 // ============================================================================
@@ -741,14 +848,10 @@ export function extractGlobalTasks(documents: WorkspaceDocEntry[]): GlobalTaskIt
   const tasks: GlobalTaskItem[] = []
   for (const doc of documents) {
     const lines = doc.content.split(/\r?\n/)
-    let inCodeFence = false
+    const fence = createFenceTracker()
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
-      if (/^\s*```/.test(line)) {
-        inCodeFence = !inCodeFence
-        continue
-      }
-      if (inCodeFence) continue
+      if (fence.update(line) !== 'outside') continue
 
       const m = line.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/)
       if (m) {
@@ -776,16 +879,19 @@ export function toggleTaskAtLineInMarkdown(
   content: string,
   lineNumber1Based: number
 ): string {
-  const lines = content.split(/\r?\n/)
+  const lines = splitKeepingLineEndings(content)
   const idx = lineNumber1Based - 1
   if (idx < 0 || idx >= lines.length) return content
 
-  lines[idx] = lines[idx].replace(
-    /^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/,
-    (_full, prefix: string, state: string, suffix: string) => {
-      const nextState = state.toLowerCase() === 'x' ? ' ' : 'x'
-      return `${prefix}${nextState}${suffix}`
-    }
-  )
+  const cr = lines[idx].endsWith('\r') ? '\r' : ''
+  const line = cr ? lines[idx].slice(0, -1) : lines[idx]
+  lines[idx] =
+    line.replace(
+      /^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/,
+      (_full, prefix: string, state: string, suffix: string) => {
+        const nextState = state.toLowerCase() === 'x' ? ' ' : 'x'
+        return `${prefix}${nextState}${suffix}`
+      }
+    ) + cr
   return lines.join('\n')
 }
