@@ -1,6 +1,6 @@
 # Klartext
 
-Version: **1.5.3**
+Version: **1.6.0**
 
 **Klartext** is a fast, local-first, cross-platform Markdown editor for macOS, Windows, and Linux. It combines a single-buffer **CodeMirror 6** editing engine (**Source**, **Live Inline Rich / Preview**, and **Split View** modes), interactive **Mermaid** diagrams with a built-in **Visual Diagram Builder**, **Multi-Root Workspaces** with strict per-root asset portability, **Concurrent Multi-Repository Git synchronization**, and an optional **Local AI Assistant** (`127.0.0.1` via Ollama or LM Studio) with a built-in **Hardware & Model Advisor** for English and Swedish.
 
@@ -22,19 +22,20 @@ Version: **1.5.3**
 </tr>
 </table>
 
-## What's new in 1.5.3
+## What's new in 1.6.0
 
-A bug-fix release focused on never losing your work:
+A safety release from a full bug check:
 
-- Images dragged onto a file go where you drop them, never into the frontmatter.
-- Changing only the case of a file name (`note.md` → `Note.md`) no longer deletes the file, and
-  renaming or moving a document never overwrites another file.
-- Autosave can't be lost by switching tabs or quitting right after typing.
-- When another program changes a file you are editing, Klartext asks: **Reload from disk** or
-  **Keep my version**.
-- Regex Replace matches the same places Search found, and `$1` works.
-- Security: Git file operations, exports and workspace manifests can no longer reach files outside
-  your folders, and credentials are never stored unencrypted.
+- Security: a repository's own Git settings can no longer make Klartext run programs, and a GitHub
+  token is never written into a cloned repository.
+- Files keep their Windows (CRLF) line endings, and renaming, moving or deleting a file while it is
+  still saving never puts your edits in the wrong place.
+- **Delete** asks first and moves items to the Trash.
+- Editing properties, tags, tables or diagrams changes only what you edit; the visual diagram
+  builder never rewrites a diagram it can't fully show.
+- Errors from Git sync, commits, renames and settings are shown instead of silently ignored.
+- Much faster typing in long documents with formulas, diagrams and tables.
+- Opening Klartext a second time brings the running window to the front.
 
 Older versions: see [CHANGELOG.md](CHANGELOG.md).
 

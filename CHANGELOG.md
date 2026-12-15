@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-15
+
 ### Security
 - A repository's own `.git/config` could make Klartext run a program (for example `core.fsmonitor`
   runs on every `git status`, which happens as soon as a folder is opened). Klartext now refuses Git
