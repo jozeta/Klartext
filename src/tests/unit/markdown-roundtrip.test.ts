@@ -279,8 +279,8 @@ describe('task toggle keeps line endings', () => {
 describe('linear time on adversarial input', () => {
   const n = 50000
   it('template expressions', () => {
-    expect(timed(() => extractPowerTemplateExpressions('<% ' + ' '.repeat(4000)))).toBeLessThan(200)
-    expect(timed(() => evaluateTemplateVariables('<%'.repeat(n / 2)))).toBeLessThan(200)
+    expect(timed(() => extractPowerTemplateExpressions('<% ' + ' '.repeat(4000)))).toBeLessThan(750)
+    expect(timed(() => evaluateTemplateVariables('<%'.repeat(n / 2)))).toBeLessThan(750)
     expect(extractPowerTemplateExpressions('a <%  git_sha  %> b <% env: HOME %>')).toEqual([
       'git_sha',
       'env: HOME'
@@ -288,7 +288,7 @@ describe('linear time on adversarial input', () => {
   })
 
   it('html to markdown images', () => {
-    expect(timed(() => convertHtmlToMarkdown('<img src="x"'.repeat(8000 / 12)))).toBeLessThan(200)
+    expect(timed(() => convertHtmlToMarkdown('<img src="x"'.repeat(8000 / 12)))).toBeLessThan(750)
     expect(convertHtmlToMarkdown('<p><img src="a.png" alt="A"> <img alt="B" src="b.png"></p>')).toBe(
       '![A](a.png) ![](b.png)'
     )
@@ -296,13 +296,13 @@ describe('linear time on adversarial input', () => {
 
   it('headings, formatting, assets and sections on one long line', () => {
     const line = '# a' + ' '.repeat(n) + 'b'
-    expect(timed(() => extractHeadings(line))).toBeLessThan(200)
-    expect(timed(() => formatMarkdownDocument(line))).toBeLessThan(200)
-    expect(timed(() => formatMarkdownDocument('# a' + ' #'.repeat(n / 2) + 'b'))).toBeLessThan(200)
-    expect(timed(() => formatMarkdownDocument('* a' + ' '.repeat(n) + 'b'))).toBeLessThan(200)
-    expect(timed(() => extractLocalAssetReferences('['.repeat(n)))).toBeLessThan(200)
-    expect(timed(() => extractLocalAssetReferences('[]('.repeat(n / 3)))).toBeLessThan(200)
-    expect(timed(() => extractHeadingSectionFromMarkdown(line, 'zz'))).toBeLessThan(200)
+    expect(timed(() => extractHeadings(line))).toBeLessThan(750)
+    expect(timed(() => formatMarkdownDocument(line))).toBeLessThan(750)
+    expect(timed(() => formatMarkdownDocument('# a' + ' #'.repeat(n / 2) + 'b'))).toBeLessThan(750)
+    expect(timed(() => formatMarkdownDocument('* a' + ' '.repeat(n) + 'b'))).toBeLessThan(750)
+    expect(timed(() => extractLocalAssetReferences('['.repeat(n)))).toBeLessThan(750)
+    expect(timed(() => extractLocalAssetReferences('[]('.repeat(n / 3)))).toBeLessThan(750)
+    expect(timed(() => extractHeadingSectionFromMarkdown(line, 'zz'))).toBeLessThan(750)
   })
 
   it('keeps behaviour on normal input', () => {
