@@ -2,6 +2,71 @@
 
 ## [Unreleased]
 
+### Security
+- A repository's own `.git/config` could make Klartext run a program (for example `core.fsmonitor`
+  runs on every `git status`, which happens as soon as a folder is opened). Klartext now refuses Git
+  for a folder whose config sets a key that can run programs, redirect connections or weaken TLS,
+  and shows "Git disabled for this folder: its .git/config sets <key>". Every git command also runs
+  with `core.fsmonitor=false`, and diffs run without external diff programs or textconv filters.
+- Cloning with a GitHub token stored the token in plain text in the clone's `.git/config` (and the
+  `<% git_remote %>` template variable could print it). The token is now passed to git for that
+  command only and never saved in the repository; remote URLs are shown without credentials.
+- HTML export inlined any file a document referenced (`![](.env)`), also from other roots. Only
+  images from the document's own root are inlined now.
+
+### Fixed
+- Opening a file with Windows line endings (CRLF) rewrote the whole file with LF line endings.
+  Files keep their line endings now.
+- Renaming or moving a file while an autosave was pending wrote your latest edits to the old path,
+  recreating the old file. Pending saves are written first now. Deleting a file or moving it to
+  another root could also bring it back; open tabs in both panes now follow (or close).
+- After a conflict with an outside change, autosave could stop for good without a banner. It now
+  resumes when you save, close the tab, or the file matches again.
+- **Delete** in the sidebar deleted files and whole folders at once and for good. It now asks first
+  (naming the item and how many files a folder holds) and moves the item to the Trash.
+- Editing one property in the Properties panel removed frontmatter that wasn't valid YAML, and
+  rewrote the other fields (`1.10` became `1.1`, `01234` became `1234`, comments were dropped).
+  Only the field you edit changes now, and invalid YAML is shown as an error instead of replaced.
+- Adding or removing a tag split existing tags (`machine learning` became `#machine`, `#learning`).
+- Accepting an AI result could replace the whole document when the selected text had changed. The
+  result is now placed only where the selection is, with an **Insert at cursor** option otherwise.
+- **Paste** in the sidebar overwrote an existing `name-copy.md`. Pasted and clipped notes now get a
+  free name, and creating a file never overwrites one.
+- The Visual Builder replaced an existing Mermaid flowchart, sequence or kanban diagram with a
+  simplified copy (losing subgraphs, styles, loops, labels and arrow types) even when nothing was
+  edited. The original is kept unless you edit on the canvas, and diagrams the builder can't show
+  fully open as code.
+- Renaming a note rewrote `[[links]]` in every root and inside code. Only links that point to the
+  renamed note are updated now.
+- Git sync errors, failed commits, renames, moves and file creation were not shown; they are now,
+  and a failed commit keeps its message. Settings that couldn't be saved now say so.
+- **Format document** and the table tools changed content (hard line breaks, `\|` in cells, `~~~`
+  code blocks, `* * *`). "Link unlinked mention" could break an existing link. Toggling a task
+  converted the file's line endings.
+- Pre-merge Git snapshots overwrote crash-recovery snapshots and were offered as "unsaved" on the
+  next launch. They are kept apart now and removed after 7 days.
+- A workspace folder inside a Git repository (not at its top) showed wrong Git paths.
+- PDF export failed for documents with more than about 1.5 MB of images.
+- Pasting a link to a hostile web page could freeze Klartext; page metadata is now read with linear
+  scanners from at most 512 KB.
+- The file tree and Git status could stop refreshing while files kept changing; they now refresh at
+  least once a second.
+- "Move to another root" always used the first other root; you now choose the root.
+- Search results could be out of date, and a double-click on Replace ran it twice.
+- Two saves of the same file at the same moment could corrupt it.
+- Opening Klartext twice ran two copies on the same settings and repositories; a second launch now
+  brings the running window to the front.
+- Errors from the local AI model mid-answer were replaced by the built-in fallback without a word;
+  long model downloads no longer time out after 5 minutes.
+- Spellcheck **Ignore** and **Add to dictionary** cleared the undo history.
+- Typing in long documents with many formulas, diagrams or tables in Inline Rich mode is much faster
+  (decorations are built for the visible part only).
+- With no workspace open, a clone was placed in `/tmp` by default; you now choose the folder.
+
+### Changed
+- Updated Electron to 45.7, simple-git to 4.3, DOMPurify to 3.5 and CodeMirror packages to their
+  latest patch versions.
+
 ## [1.5.3] - 2026-11-17
 
 ### Fixed
