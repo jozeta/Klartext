@@ -46,7 +46,20 @@ import {
   shouldRunScheduledUpdateCheck
 } from '../../shared/constants'
 import { AutosaveScheduler } from '../features/editor/autosave-scheduler'
-import { decideExternalChange } from '../features/editor/external-change'
+import { applyExternalChange } from '../features/editor/external-change'
+import { editorTextToFileText } from '../features/editor/line-endings'
+import { chooseAITarget, placeAIResult } from '../features/ai/ai-result-placement'
+import { describeSettingsError, rollbackSettings } from './settings-update'
+import { parentDirectory } from './paths'
+import {
+  activeKeyAfterRemoval,
+  moveTabToRoot,
+  removeTabsUnder,
+  renameTabs,
+  renamedTabKey,
+  replaceTemplateContent,
+  tabKeysUnder
+} from '../features/editor/open-tabs'
 import { createCoalescedRunner } from '../features/workspace/coalesced-runner'
 import { DEFAULT_FRONTMATTER_PROPERTIES } from '../../shared/schemas'
 import {
@@ -275,6 +288,8 @@ export const App: React.FC = () => {
     referencedAssets: string[]
   } | null>(null)
   const [exportStatusBanner, setExportStatusBanner] = useState<string | null>(null)
+  // Why the last settings change was rejected by main (shown in a banner until dismissed).
+  const [settingsError, setSettingsError] = useState<string | null>(null)
 
   // Local AI streaming & diff review state
   const [pendingAIDiff, setPendingAIDiff] = useState<{
@@ -283,6 +298,8 @@ export const App: React.FC = () => {
     isStreaming: boolean
     requestId: string
     error?: string
+    /** The request was for the whole document (nothing was selected). */
+    wholeDocument?: boolean
   } | null>(null)
   const [aiInstructionDialog, setAiInstructionDialog] = useState<{
     open: boolean
@@ -306,6 +323,13 @@ export const App: React.FC = () => {
     () => autosaveScheduler.flushAll(),
     [autosaveScheduler]
   )
+  // Latest tabs of both panes, for event handlers that run outside React's render cycle.
+  const openTabsRef = useRef<OpenDocumentTab[]>([])
+  openTabsRef.current = [...tabs, ...secondaryTabs]
+  // Tabs whose file changed on disk while they had unsaved edits. Their autosave keeps a recovery
+  // snapshot but doesn't overwrite the file until the user picks a version in the banner. Cleared
+  // when the user picks a version, saves manually, or closes the document's last tab.
+  const externalConflictKeysRef = useRef(new Set<string>())
   const primaryActiveTab = useMemo(
     () => tabs.find((t) => t.key === activeTabKey) || tabs[0] || null,
     [tabs, activeTabKey]
@@ -341,6 +365,9 @@ export const App: React.FC = () => {
     (pane: 'primary' | 'secondary', tabKey: string) => {
       // Write the tab's pending autosave now instead of dropping it with the tab.
       void flushPendingAutosave(tabKey)
+      if (openTabsRef.current.filter((t) => t.key === tabKey).length <= 1) {
+        externalConflictKeysRef.current.delete(tabKey)
+      }
       if (pane === 'primary') {
         setTabs((prev) => {
           const remaining = prev.filter((t) => t.key !== tabKey)
@@ -696,6 +723,9 @@ export const App: React.FC = () => {
   }, [resolvedTheme, settings])
 
   const isBootedRef = useRef(false)
+  // Latest settings for callbacks that run later (autosave timers, editor listeners).
+  const settingsRef = useRef<AppSettings | null>(settings)
+  settingsRef.current = settings
 
   const handleUpdateSettings = useCallback(async (partial: Partial<AppSettings>) => {
     const effective: Partial<AppSettings> = { ...partial }
@@ -750,12 +780,24 @@ export const App: React.FC = () => {
       setLastActiveRightPanel('tasks')
     }
 
+    const previous = settingsRef.current
     setSettings((prev) => (prev ? { ...prev, ...effective } : prev))
+    if (settingsRef.current) settingsRef.current = { ...settingsRef.current, ...effective }
     try {
       const updated = await window.klartext.updateSettings(effective)
       setSettings((prev) => ({ ...(prev || updated), ...updated, ...effective }))
-    } catch {
-      // Keep optimistic state if main process update fails
+      return true
+    } catch (err) {
+      // Main rejected the change (e.g. an invalid value): undo it so the UI doesn't show a
+      // setting that wasn't saved, and say why.
+      if (previous) {
+        setSettings((prev) => (prev ? rollbackSettings(prev, previous, effective) : prev))
+        if (settingsRef.current) {
+          settingsRef.current = rollbackSettings(settingsRef.current, previous, effective)
+        }
+      }
+      setSettingsError(describeSettingsError(err))
+      return false
     }
   }, [])
 
@@ -1503,12 +1545,6 @@ export const App: React.FC = () => {
     return window.klartext.onFlushPendingSaves(flushAllPendingAutosaves)
   }, [flushAllPendingAutosaves])
 
-  // Latest tabs of both panes, for event handlers that run outside React's render cycle.
-  const openTabsRef = useRef<OpenDocumentTab[]>([])
-  openTabsRef.current = [...tabs, ...secondaryTabs]
-  // Tabs whose file changed on disk while they had unsaved edits. Their autosave keeps a recovery
-  // snapshot but doesn't overwrite the file until the user picks a version in the banner.
-  const externalConflictKeysRef = useRef(new Set<string>())
 
   // One tree/Git refresh per burst of watcher events (see createCoalescedRunner).
   const refreshWorkspaceAndTreesRef = useRef(refreshWorkspaceAndTrees)
@@ -1532,27 +1568,18 @@ export const App: React.FC = () => {
       window.klartext
         .readDocument(ev.rootId, ev.relativePath)
         .then(({ content: diskContent }) => {
-          const target = openTabsRef.current.find((t) => t.key === key)
-          if (!target) return
-          const action = decideExternalChange(target, diskContent)
-          if (action === 'ignore') return
-          if (action === 'conflict') externalConflictKeysRef.current.add(key)
+          if (!openTabsRef.current.some((t) => t.key === key)) return
+          // Decide against the tab as it is when the change is applied (it may have been saved or
+          // edited since the read started); only a real conflict holds back its autosave.
           const apply = (prev: OpenDocumentTab[]) =>
             prev.map((t) => {
               if (t.key !== key) return t
-              // Re-check against the tab as it is now; it may have changed since the read started.
-              const now = decideExternalChange(t, diskContent)
-              if (now === 'reload') {
-                return {
-                  ...t,
-                  content: diskContent,
-                  savedContent: diskContent,
-                  dirty: false,
-                  externalConflictContent: undefined
-                }
+              const result = applyExternalChange(t, diskContent)
+              if (result.action === 'conflict') externalConflictKeysRef.current.add(key)
+              else if (result.tab.externalConflictContent === undefined) {
+                externalConflictKeysRef.current.delete(key)
               }
-              if (now === 'conflict') return { ...t, externalConflictContent: diskContent }
-              return t
+              return result.tab
             })
           setTabs(apply)
           setSecondaryTabs(apply)
@@ -1578,6 +1605,8 @@ export const App: React.FC = () => {
           )
         setTabs(apply)
         setSecondaryTabs(apply)
+        // The discarded edits must not come back as a crash-recovery prompt.
+        await window.klartext.clearRecoverySnapshot(tab.rootId, tab.relativePath).catch(() => {})
         return
       }
       // Keep my version: write it over the version on disk now.
@@ -1667,61 +1696,56 @@ export const App: React.FC = () => {
       } else if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault()
         if (activeTab) {
-          if (activeTab.rootId === '__templates__') {
-            const currentTpls =
-              settings?.customTemplates && settings.customTemplates.length > 0
-                ? settings.customTemplates
-                : DEFAULT_BUILT_IN_TEMPLATES
-            const nextTpls = currentTpls.map((t) =>
-              t.name === activeTab.relativePath
-                ? { ...t, content: activeTab.content, updatedAt: Date.now() }
-                : t
-            )
-            handleUpdateSettings({ customTemplates: nextTpls })
-            setTabs((prev) =>
+          const savedText = activeTab.content
+          // A manual save is the user's choice of version: it also ends an external-change
+          // conflict, so later autosaves write again (both panes).
+          const markSaved = () => {
+            externalConflictKeysRef.current.delete(activeTab.key)
+            const apply = (prev: OpenDocumentTab[]) =>
               prev.map((t) =>
                 t.key === activeTab.key
                   ? {
                       ...t,
-                      savedContent: t.content,
-                      dirty: false,
+                      savedContent: savedText,
+                      dirty: t.content !== savedText,
                       externalConflictContent: undefined
                     }
                   : t
               )
+            setTabs(apply)
+            setSecondaryTabs(apply)
+          }
+          autosaveScheduler.cancel(activeTab.key)
+          if (activeTab.rootId === '__templates__') {
+            const nextTpls = replaceTemplateContent(
+              settingsRef.current?.customTemplates,
+              activeTab.relativePath,
+              savedText
             )
+            void handleUpdateSettings({ customTemplates: nextTpls }).then((ok) => ok && markSaved())
           } else {
             window.klartext
-              .writeDocument(activeTab.rootId, activeTab.relativePath, activeTab.content)
-              .then(() => {
-                setTabs((prev) =>
-                  prev.map((t) =>
-                    t.key === activeTab.key
-                      ? {
-                          ...t,
-                          savedContent: t.content,
-                          dirty: false,
-                          externalConflictContent: undefined
-                        }
-                      : t
-                  )
-                )
-              })
+              .writeDocument(activeTab.rootId, activeTab.relativePath, savedText)
+              .then(markSaved)
+              .catch((err) => console.error('[Klartext] Save failed', err))
           }
         }
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [activeTab, settings, handleUpdateSettings])
+  }, [activeTab, settings, handleUpdateSettings, autosaveScheduler])
 
   const handleEditorContentChangeForTab = (
     targetTab: OpenDocumentTab,
-    nextContent: string
+    editorText: string
   ) => {
     const tabKey = targetTab.key
     const rootId = targetTab.rootId
     const relativePath = targetTab.relativePath
+    // The editor works with "\n"; keep the file's own line ending (CRLF files stay CRLF).
+    const latestTab = openTabsRef.current.find((t) => t.key === tabKey) || targetTab
+    const nextContent = editorTextToFileText(editorText, latestTab.savedContent)
 
     const applyOptimistic = (prev: OpenDocumentTab[]) =>
       prev.map((t) =>
@@ -1738,16 +1762,15 @@ export const App: React.FC = () => {
 
     const save = async () => {
       if (rootId === '__templates__') {
-        const currentTpls =
-          settings?.customTemplates && settings.customTemplates.length > 0
-            ? settings.customTemplates
-            : DEFAULT_BUILT_IN_TEMPLATES
-        const nextTpls = currentTpls.map((t) =>
-          t.name === relativePath
-            ? { ...t, content: nextContent, updatedAt: Date.now() }
-            : t
+        // Read the templates when the save runs, not when it was scheduled: another template's
+        // save may have changed them in the meantime.
+        const nextTpls = replaceTemplateContent(
+          settingsRef.current?.customTemplates,
+          relativePath,
+          nextContent
         )
-        await handleUpdateSettings({ customTemplates: nextTpls })
+        // A rejected update leaves the tab dirty (the banner says why).
+        if (!(await handleUpdateSettings({ customTemplates: nextTpls }))) return
         const applySaved = (prev: OpenDocumentTab[]) =>
           prev.map((t) =>
             t.key === tabKey
@@ -1766,7 +1789,12 @@ export const App: React.FC = () => {
       await window.klartext.saveRecoverySnapshot(rootId, relativePath, nextContent)
       // The file changed on disk while this tab had unsaved edits: keep the recovery snapshot, but
       // don't overwrite the other version until the user chooses in the banner.
-      if (externalConflictKeysRef.current.has(tabKey)) return
+      if (
+        externalConflictKeysRef.current.has(tabKey) ||
+        openTabsRef.current.some((t) => t.key === tabKey && t.externalConflictContent !== undefined)
+      ) {
+        return
+      }
       await window.klartext.writeDocument(rootId, relativePath, nextContent)
       const applySaved = (prev: OpenDocumentTab[]) =>
         prev.map((t) =>
@@ -1781,7 +1809,7 @@ export const App: React.FC = () => {
       setTabs(applySaved)
       setSecondaryTabs(applySaved)
     }
-    autosaveScheduler.schedule(tabKey, settings?.autosaveDelayMs || 900, save)
+    autosaveScheduler.schedule(tabKey, settingsRef.current?.autosaveDelayMs || 900, save)
   }
 
   const handleEditorContentChange = (nextContent: string) => {
@@ -1818,15 +1846,17 @@ export const App: React.FC = () => {
     []
   )
 
+  // The asset goes next to the document of the pane it was pasted into (not the focused pane's).
   const handlePasteOrDropAsset = async (
+    targetTab: OpenDocumentTab | null,
     fileName: string,
     mimeType: string,
     base64Data: string
   ): Promise<string> => {
-    if (!activeTab) return ''
+    if (!targetTab) return ''
     const saved = await window.klartext.saveAsset({
-      rootId: activeTab.rootId,
-      documentRelativePath: activeTab.relativePath,
+      rootId: targetTab.rootId,
+      documentRelativePath: targetTab.relativePath,
       fileName,
       mimeType,
       base64Data,
@@ -1856,6 +1886,9 @@ export const App: React.FC = () => {
   const handleConfirmCrossRootMove = async (migrateAssets: boolean) => {
     if (!crossRootMovePrompt) return
     const { sourceRootId, sourceRelativePath, targetRootId } = crossRootMovePrompt
+    const oldKey = `${sourceRootId}::${sourceRelativePath}`
+    // Main moves the file as it is on disk: write pending edits first so they move with it.
+    await autosaveScheduler.flush(oldKey)
     const res = await window.klartext.moveDocumentCrossRoot({
       sourceRootId,
       sourceRelativePath,
@@ -1864,21 +1897,63 @@ export const App: React.FC = () => {
       migrateAssets
     })
     setCrossRootMovePrompt(null)
+    externalConflictKeysRef.current.delete(oldKey)
+    const target = {
+      rootId: targetRootId,
+      rootName: roots.find((r) => r.id === targetRootId)?.name || targetRootId,
+      relativePath: res.movedFileRelativePath,
+      content: res.updatedMarkdown
+    }
+    const newKey = `${targetRootId}::${res.movedFileRelativePath}`
+    const wasOpen = openTabsRef.current.some((t) => t.key === oldKey)
+    // The open tab (in either pane) follows the document instead of being closed.
+    setTabs((prev) => moveTabToRoot(prev, oldKey, target))
+    setSecondaryTabs((prev) => moveTabToRoot(prev, oldKey, target))
+    setActiveTabKey((k) => (k === oldKey ? newKey : k))
+    setSecondaryActiveTabKey((k) => (k === oldKey ? newKey : k))
     await refreshWorkspaceAndTrees()
-    const oldKey = `${sourceRootId}::${sourceRelativePath}`
-    setTabs((prev) => prev.filter((t) => t.key !== oldKey))
-    await openDocument(targetRootId, res.movedFileRelativePath)
+    if (!wasOpen) await openDocument(targetRootId, res.movedFileRelativePath)
+  }
+
+  // Puts an accepted AI result into the active document. Returns false (and changes nothing) when
+  // the text the request was made for can no longer be found; the dialog then offers to insert
+  // the result at the cursor. Only a request for the whole document replaces the whole document.
+  const applyAIResult = (
+    proposedText: string,
+    targetText: string,
+    mode: 'replace' | 'insert-below'
+  ): boolean => {
+    if (!activeTab) return false
+    const next = placeAIResult({
+      documentText: activeTab.content,
+      targetText,
+      proposedText,
+      wholeDocument:
+        Boolean(pendingAIDiff?.wholeDocument) &&
+        (targetText === pendingAIDiff?.originalText || targetText === activeTab.content),
+      mode
+    })
+    if (next === null) return false
+    handleEditorContentChange(next)
+    setPendingAIDiff(null)
+    setAiInstructionDialog(null)
+    return true
+  }
+
+  const insertAIResultAtCursor = (proposedText: string) => {
+    dispatchTextInsert(proposedText)
+    setPendingAIDiff(null)
+    setAiInstructionDialog(null)
   }
 
   const openAICustomInstructionDialog = (explicitSelectedText?: string) => {
-    const domSel = window.getSelection()?.toString()?.trim() || ''
-    const cmSel = String((window as any).__klartextSelectedText || '').trim()
-    const initialSelectedText =
-      (explicitSelectedText && explicitSelectedText.trim()) ||
-      domSel ||
-      cmSel ||
-      activeTab?.content ||
-      ''
+    const domSel = window.getSelection()?.toString() || ''
+    const cmSel = String((window as any).__klartextSelectedText || '')
+    // Only text that occurs in the document can be replaced by the result later; the editor's
+    // own selection (Markdown source) comes before the DOM selection (rendered text).
+    const initialSelectedText = activeTab
+      ? chooseAITarget(activeTab.content, [explicitSelectedText, cmSel, domSel]).text
+      : ''
     setAiInstructionDialog({
       open: true,
       selectedText: initialSelectedText
@@ -1896,20 +1971,27 @@ export const App: React.FC = () => {
       await handleUpdateSettings({ rightSidebarOpen: true })
     }
     const requestId = `ai-${Date.now()}`
-    const domOrCmSel =
-      window.getSelection()?.toString()?.trim() ||
-      String((window as any).__klartextSelectedText || '').trim()
-    const originalText =
+    const target =
       selectedSnippet && selectedSnippet.trim().length > 0
+        ? chooseAITarget(activeTab.content, [selectedSnippet])
+        : chooseAITarget(activeTab.content, [
+            String((window as any).__klartextSelectedText || ''),
+            window.getSelection()?.toString() || ''
+          ])
+    // A snippet the user typed into the dialog is sent as is, even if it isn't in the document
+    // (accepting it then offers "Insert at cursor").
+    const originalText =
+      selectedSnippet && selectedSnippet.trim().length > 0 && target.wholeDocument &&
+      selectedSnippet.trim() !== activeTab.content.trim()
         ? selectedSnippet
-        : domOrCmSel.length > 0
-          ? domOrCmSel
-          : activeTab.content
+        : target.text
+    const wholeDocument = target.wholeDocument && originalText === target.text
     setPendingAIDiff({
       originalText,
       proposedText: '',
       isStreaming: true,
-      requestId
+      requestId,
+      wholeDocument
     })
     try {
       await window.klartext.startAIStream({
@@ -4321,6 +4403,27 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {settingsError && (
+        <div
+          role="alert"
+          data-testid="settings-error-banner"
+          className="px-4 py-1.5 bg-secondary border-b border-subtle flex items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2 text-danger font-medium min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="truncate">Setting not saved: {settingsError}</span>
+          </div>
+          <button
+            type="button"
+            data-testid="settings-error-dismiss-btn"
+            onClick={() => setSettingsError(null)}
+            className="px-2 py-1 rounded-sm bg-app border border-subtle text-primary hover:bg-hover shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* A file open in an editor changed on disk while it had unsaved edits */}
       {(() => {
         const conflicted = [...tabs, ...secondaryTabs].find(
@@ -4569,21 +4672,21 @@ export const App: React.FC = () => {
                   await refreshWorkspaceAndTrees()
                 }}
                 onDeleteFileInRoot={async (rootId, relativePath) => {
+                  // The user chose to delete: drop the affected tabs' pending autosaves (in both
+                  // panes) so they can't recreate the file afterwards.
+                  for (const key of tabKeysUnder(openTabsRef.current, rootId, relativePath)) {
+                    autosaveScheduler.cancel(key)
+                    externalConflictKeysRef.current.delete(key)
+                  }
                   await window.klartext.deleteDocument(rootId, relativePath)
-                  const closedKey = `${rootId}::${relativePath}`
-                  const folderPrefix = `${rootId}::${relativePath}/`
-                  setTabs((prev) => {
-                    const remaining = prev.filter(
-                      (t) => t.key !== closedKey && !t.key.startsWith(folderPrefix)
-                    )
-                    if (
-                      activeTabKey === closedKey ||
-                      (activeTabKey && activeTabKey.startsWith(folderPrefix))
-                    ) {
-                      setActiveTabKey(remaining[0]?.key || null)
-                    }
-                    return remaining
-                  })
+                  const remainingPrimary = removeTabsUnder(tabs, rootId, relativePath)
+                  const remainingSecondary = removeTabsUnder(secondaryTabs, rootId, relativePath)
+                  setTabs((prev) => removeTabsUnder(prev, rootId, relativePath))
+                  setSecondaryTabs((prev) => removeTabsUnder(prev, rootId, relativePath))
+                  setActiveTabKey(activeKeyAfterRemoval(activeTabKey, remainingPrimary))
+                  setSecondaryActiveTabKey(
+                    activeKeyAfterRemoval(secondaryActiveTabKey, remainingSecondary)
+                  )
                   if (
                     selectedFolder &&
                     selectedFolder.rootId === rootId &&
@@ -4596,7 +4699,17 @@ export const App: React.FC = () => {
                   await refreshWorkspaceAndTrees()
                 }}
                 onRenameFileInRoot={async (rootId, oldRelativePath, newRelativePath) => {
-                  await window.klartext.renameDocument(rootId, oldRelativePath, newRelativePath)
+                  // Write every pending autosave first: a save scheduled for the old path would
+                  // otherwise recreate the old file after the rename, and one scheduled for a
+                  // document that links here would undo the wikilink refactor below.
+                  await autosaveScheduler.flushAll()
+                  const renameResult = await window.klartext.renameDocument(
+                    rootId,
+                    oldRelativePath,
+                    newRelativePath
+                  )
+                  // Main rewrites the document's image links when it moves to another folder.
+                  const movedMarkdown = renameResult.updatedMarkdown || undefined
 
                   // If the renamed file is a Markdown document and its headline is still Untitled, update the headline (and frontmatter title if Untitled) to the new file name without extension
                   const oldKey = `${rootId}::${oldRelativePath}`
@@ -4609,10 +4722,8 @@ export const App: React.FC = () => {
                     const newBaseTitle = (
                       newRelativePath.split('/').pop() || newRelativePath
                     ).replace(/\.(md|markdown|mdx)$/i, '')
-                    const openRenamedTab =
-                      tabs.find((t) => t.key === oldKey) ||
-                      secondaryTabs.find((t) => t.key === oldKey)
-                    let currentDocContent = openRenamedTab?.content
+                    const openRenamedTab = openTabsRef.current.find((t) => t.key === oldKey)
+                    let currentDocContent = movedMarkdown ?? openRenamedTab?.content
                     if (currentDocContent === undefined) {
                       try {
                         const diskDoc = await window.klartext.readDocument(rootId, newRelativePath)
@@ -4674,17 +4785,14 @@ export const App: React.FC = () => {
                       const isRenamedDoc =
                         doc.rootId === rootId && doc.relativePath === oldRelativePath
                       const targetRel = isRenamedDoc ? newRelativePath : doc.relativePath
-                      const openTab =
-                        tabs.find((t) => t.rootId === doc.rootId && t.relativePath === doc.relativePath) ||
-                        secondaryTabs.find(
-                          (t) => t.rootId === doc.rootId && t.relativePath === doc.relativePath
-                        )
-                      const sourceContent =
-                        isRenamedDoc && updatedRenamedDocContent !== undefined
-                          ? updatedRenamedDocContent
-                          : openTab
-                            ? openTab.content
-                            : doc.content
+                      const openTab = openTabsRef.current.find(
+                        (t) => t.rootId === doc.rootId && t.relativePath === doc.relativePath
+                      )
+                      const sourceContent = isRenamedDoc
+                        ? (updatedRenamedDocContent ?? movedMarkdown ?? openTab?.content ?? doc.content)
+                        : openTab
+                          ? openTab.content
+                          : doc.content
                       const refactored = refactorWikiLinksOnRename(
                         sourceContent,
                         oldRelativePath,
@@ -4698,30 +4806,21 @@ export const App: React.FC = () => {
                         await window.klartext
                           .writeDocument(doc.rootId, targetRel, refactored.nextContent)
                           .catch(() => {})
-                        setTabs((prev) =>
+                        // The refactored text is what is on disk now: the tabs are clean.
+                        const applyRefactor = (prev: OpenDocumentTab[]) =>
                           prev.map((t) =>
                             t.rootId === doc.rootId &&
                             (t.relativePath === doc.relativePath || t.relativePath === targetRel)
                               ? {
                                   ...t,
                                   content: refactored.nextContent,
-                                  savedContent: refactored.nextContent
+                                  savedContent: refactored.nextContent,
+                                  dirty: false
                                 }
                               : t
                           )
-                        )
-                        setSecondaryTabs((prev) =>
-                          prev.map((t) =>
-                            t.rootId === doc.rootId &&
-                            (t.relativePath === doc.relativePath || t.relativePath === targetRel)
-                              ? {
-                                  ...t,
-                                  content: refactored.nextContent,
-                                  savedContent: refactored.nextContent
-                                }
-                              : t
-                          )
-                        )
+                        setTabs(applyRefactor)
+                        setSecondaryTabs(applyRefactor)
                       }
                     }
                   }
@@ -4829,36 +4928,30 @@ export const App: React.FC = () => {
                     selectedFolder: updatedSelectedFolder
                   })
 
+                  // Both panes; the renamed document takes over the text now on disk (rewritten
+                  // image links, updated heading, refactored wikilinks).
+                  const renamedContent = updatedRenamedDocContent ?? movedMarkdown
                   const applyTabRename = (prev: OpenDocumentTab[]) =>
-                    prev.map((t) => {
-                      if (t.key === oldKey) {
-                        return {
-                          ...t,
-                          key: newKey,
-                          relativePath: newRelativePath,
-                          ...(updatedRenamedDocContent !== undefined
-                            ? {
-                                content: updatedRenamedDocContent,
-                                savedContent: updatedRenamedDocContent,
-                                dirty: false
-                              }
-                            : {})
-                        }
-                      }
-                      if (t.rootId === rootId && t.relativePath.startsWith(oldFolderPrefix)) {
-                        const updatedRel = `${newRelativePath}/${t.relativePath.slice(oldFolderPrefix.length)}`
-                        return {
-                          ...t,
-                          key: `${rootId}::${updatedRel}`,
-                          relativePath: updatedRel
-                        }
-                      }
-                      return t
-                    })
+                    renameTabs(prev, rootId, oldRelativePath, newRelativePath, renamedContent)
                   setTabs(applyTabRename)
                   setSecondaryTabs(applyTabRename)
+                  for (const key of Array.from(externalConflictKeysRef.current)) {
+                    const next = renamedTabKey(key, rootId, oldRelativePath, newRelativePath)
+                    if (next !== key) {
+                      externalConflictKeysRef.current.delete(key)
+                      externalConflictKeysRef.current.add(next)
+                    }
+                  }
+                  setSecondaryActiveTabKey((k) =>
+                    k ? renamedTabKey(k, rootId, oldRelativePath, newRelativePath) : k
+                  )
                   if (activeTabKey === oldKey) {
                     setActiveTabKey(newKey)
+                  } else if (
+                    activeTabKey &&
+                    renamedTabKey(activeTabKey, rootId, oldRelativePath, newRelativePath) !== activeTabKey
+                  ) {
+                    setActiveTabKey(renamedTabKey(activeTabKey, rootId, oldRelativePath, newRelativePath))
                   } else if (/\.(md|markdown|svg)$/i.test(newRelativePath)) {
                     await openDocument(rootId, newRelativePath)
                   }
@@ -5141,7 +5234,9 @@ export const App: React.FC = () => {
                 onChangeContent={(nextContent) =>
                   handleEditorContentChangeForTab(primaryActiveTab, nextContent)
                 }
-                onPasteOrDropAsset={handlePasteOrDropAsset}
+                onPasteOrDropAsset={(fileName, mimeType, base64Data) =>
+                  handlePasteOrDropAsset(primaryActiveTab, fileName, mimeType, base64Data)
+                }
                 onOpenExcalidrawModal={(drawingRelPath) =>
                   setExcalidrawTarget({
                     rootId: primaryActiveTab.rootId,
@@ -5388,7 +5483,9 @@ export const App: React.FC = () => {
                     onChangeContent={(nextContent) =>
                       handleEditorContentChangeForTab(secondaryActiveTab, nextContent)
                     }
-                    onPasteOrDropAsset={handlePasteOrDropAsset}
+                    onPasteOrDropAsset={(fileName, mimeType, base64Data) =>
+                      handlePasteOrDropAsset(secondaryActiveTab, fileName, mimeType, base64Data)
+                    }
                     onOpenExcalidrawModal={(drawingRelPath) =>
                       setExcalidrawTarget({
                         rootId: secondaryActiveTab.rootId,
@@ -5584,24 +5681,10 @@ export const App: React.FC = () => {
                         onUpdateSettings={handleUpdateSettings}
                         onStartAIAction={handleTriggerAIAction}
                         onCancelStream={(requestId) => window.klartext.cancelAIStream(requestId)}
-                        onAcceptDiff={(proposedText) => {
-                          if (
-                            activeTab &&
-                            pendingAIDiff &&
-                            pendingAIDiff.originalText !== activeTab.content &&
-                            activeTab.content.includes(pendingAIDiff.originalText)
-                          ) {
-                            handleEditorContentChange(
-                              activeTab.content.replace(
-                                pendingAIDiff.originalText,
-                                proposedText
-                              )
-                            )
-                          } else {
-                            handleEditorContentChange(proposedText)
-                          }
-                          setPendingAIDiff(null)
-                        }}
+                        onAcceptDiff={(proposedText) =>
+                          applyAIResult(proposedText, pendingAIDiff?.originalText ?? '', 'replace')
+                        }
+                        onInsertAtCursor={insertAIResultAtCursor}
                         onRejectDiff={() => setPendingAIDiff(null)}
                         onOpenHelpAI={() => openRightHelpPanel('ai')}
                         onOpenCitation={(rootId, relPath) => openDocument(rootId, relPath)}
@@ -6118,11 +6201,8 @@ export const App: React.FC = () => {
 
       {showGitHubWizardModal && (
         <GitHubWorkspaceWizardModal
-          defaultParentDir={
-            roots[0]?.path
-              ? roots[0].path.split('/').slice(0, -1).join('/') || '/tmp'
-              : '/tmp'
-          }
+          // Next to the first workspace folder; with none open the user chooses (no /tmp guess).
+          defaultParentDir={roots[0]?.path ? parentDirectory(roots[0].path) : ''}
           onClose={() => setShowGitHubWizardModal(false)}
           onCloneSuccess={async () => {
             setShowGitHubWizardModal(false)
@@ -6170,31 +6250,13 @@ export const App: React.FC = () => {
             handleTriggerAIAction('custom', instruction, undefined, targetText)
           }}
           onCancelStream={(requestId) => window.klartext.cancelAIStream(requestId)}
-          onAcceptResult={(proposedText, targetText) => {
-            if (
-              activeTab &&
-              targetText &&
-              targetText !== activeTab.content &&
-              activeTab.content.includes(targetText)
-            ) {
-              handleEditorContentChange(activeTab.content.replace(targetText, proposedText))
-            } else {
-              handleEditorContentChange(proposedText)
-            }
-            setPendingAIDiff(null)
-            setAiInstructionDialog(null)
-          }}
-          onInsertBelowResult={(proposedText, targetText) => {
-            if (activeTab && targetText && activeTab.content.includes(targetText)) {
-              handleEditorContentChange(
-                activeTab.content.replace(targetText, `${targetText}\n\n${proposedText}`)
-              )
-            } else if (activeTab) {
-              handleEditorContentChange(`${activeTab.content}\n\n${proposedText}`)
-            }
-            setPendingAIDiff(null)
-            setAiInstructionDialog(null)
-          }}
+          onAcceptResult={(proposedText, targetText) =>
+            applyAIResult(proposedText, targetText, 'replace')
+          }
+          onInsertBelowResult={(proposedText, targetText) =>
+            applyAIResult(proposedText, targetText, 'insert-below')
+          }
+          onInsertAtCursor={insertAIResultAtCursor}
           onClose={() => setAiInstructionDialog(null)}
         />
       )}

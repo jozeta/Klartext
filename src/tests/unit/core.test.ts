@@ -187,7 +187,7 @@ Footer line.`
 
   it('renders Inline Rich decorations including Mermaid widget on Welcome.md', async () => {
     const { EditorState } = await import('@codemirror/state')
-    const { createLivePreviewExtension } = await import(
+    const { buildLiveDecorations } = await import(
       '../../renderer/features/editor/live-preview-extension'
     )
     const starterContent = `---
@@ -225,18 +225,15 @@ flowchart LR
     B --> D["Local AI (SV / EN)"]
 \`\`\`
 `
-    const ext = createLivePreviewExtension({
+    const liveOpts = {
       inlineRichMode: true,
       rootId: 'root-starter',
       onResolveConflict: () => {},
       onNavigateLink: () => {},
       onOpenExcalidraw: () => {}
-    })
-    const state = EditorState.create({
-      doc: starterContent,
-      extensions: [ext]
-    })
-    const decoSet = state.field(ext[0])
+    }
+    const state = EditorState.create({ doc: starterContent })
+    const decoSet = buildLiveDecorations(state, liveOpts)
     const foundWidgets: string[] = []
     decoSet.between(0, state.doc.length, (from, _to, value) => {
       const w = (value.spec as { widget?: { constructor: { name: string } } })?.widget
@@ -266,11 +263,8 @@ flowchart LR
       'Hidden body',
       '</details>'
     ].join('\n')
-    const richState = EditorState.create({
-      doc: richSample,
-      extensions: [ext]
-    })
-    const richDecoSet = richState.field(ext[0])
+    const richState = EditorState.create({ doc: richSample })
+    const richDecoSet = buildLiveDecorations(richState, liveOpts)
     const richClasses: string[] = []
     const richWidgets: string[] = []
     richDecoSet.between(0, richState.doc.length, (_from, _to, value) => {

@@ -43,7 +43,7 @@ export const GitHubWorkspaceWizardModal: React.FC<GitHubWorkspaceWizardModalProp
   const [repoInput, setRepoInput] = useState('')
   const [personalAccessToken, setPersonalAccessToken] = useState('')
   const [saveTokenToKeychain, setSaveTokenToKeychain] = useState(true)
-  const [parentDir, setParentDir] = useState(defaultParentDir || '/tmp')
+  const [parentDir, setParentDir] = useState(defaultParentDir)
   const [folderName, setFolderName] = useState('')
   const [workspaceName, setWorkspaceName] = useState('')
   const [isCloning, setIsCloning] = useState(false)
@@ -91,8 +91,11 @@ export const GitHubWorkspaceWizardModal: React.FC<GitHubWorkspaceWizardModalProp
     }
     const finalFolder = (folderName.trim() || inferredRepoBaseName).replace(/[/\\]+/g, '-')
     const finalName = workspaceName.trim() || finalFolder
-    const cleanParent = parentDir.trim().replace(/\/+$/, '') || '/tmp'
-    const targetDir = `${cleanParent}/${finalFolder}`
+    const cleanParent = parentDir.trim().replace(/([^:\\/])[\\/]+$/, '$1')
+    if (!cleanParent) {
+      setErrorMsg('Choose the local parent directory to clone into.')
+      return
+    }
 
     // The token goes to the main process separately and is sent as an HTTP header for the clone
     // only; putting it in the URL would store it in the clone's .git/config.
@@ -307,8 +310,8 @@ export const GitHubWorkspaceWizardModal: React.FC<GitHubWorkspaceWizardModalProp
               <div className="p-2.5 rounded-md bg-secondary border border-subtle text-[11px] text-muted">
                 Cloning <code className="font-mono text-primary font-medium">{normalizedRepoUrl}</code> into{' '}
                 <code className="font-mono text-primary font-medium">
-                  {(parentDir.trim().replace(/\/+$/, '') || '/tmp') +
-                    '/' +
+                  {(parentDir.trim().replace(/([^:\\/])[\\/]+$/, '$1') || '…') +
+                    (parentDir.includes('\\') ? '\\' : '/') +
                     (folderName.trim() || inferredRepoBaseName)}
                 </code>
               </div>

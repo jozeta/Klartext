@@ -1,5 +1,5 @@
 import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
-import { StateField } from '@codemirror/state'
+import { StateEffect, StateField } from '@codemirror/state'
 
 export type SupportedSpellLanguage = 'en-US' | 'sv-SE' | 'de-DE' | 'es-ES' | 'fr-FR'
 
@@ -709,7 +709,8 @@ export interface SpellcheckExtensionOptions {
   enabled: boolean
   languages: string[]
   customWords: string[]
-  ignoredOccurrences?: string[]
+  /** Words ignored in this document only ("Ignore"), compared case-insensitively. */
+  ignoredWords?: string[]
   onContextMenuMisspelledWord?: (info: {
     word: string
     from: number
@@ -730,8 +731,9 @@ function buildSpellcheckDecorations(
 ): DecorationSet {
   if (!opts.enabled) return Decoration.none
 
-  const ignoredSet = new Set(opts.ignoredOccurrences || [])
-  const customSet = new Set(opts.customWords.map((w) => w.toLowerCase()))
+  const customSet = new Set(
+    [...opts.customWords, ...(opts.ignoredWords || [])].map((w) => w.toLowerCase())
+  )
   const langKey = (opts.languages.length > 0 ? opts.languages : ['en-US', 'sv-SE']).join(',')
   const decos: Array<{ from: number; to: number; value: Decoration }> = []
   const doc = state.doc
@@ -778,8 +780,6 @@ function buildSpellcheckDecorations(
       if (customSet.has(lower)) continue
       const from = line.from + match.index
       const to = from + word.length
-      const occKey = `${from}:${to}:${lower}`
-      if (ignoredSet.has(occKey)) continue
 
       const cacheKey = `${langKey}::${lower}`
       let correct = wordSpellCache.get(cacheKey)
@@ -807,22 +807,36 @@ function buildSpellcheckDecorations(
   return Decoration.set(decos, true)
 }
 
-export function createSpellcheckExtension(opts: SpellcheckExtensionOptions) {
-  const field = StateField.define<DecorationSet>({
+/**
+ * Changes the dictionary and the ignored words of a running editor. Recreating the editor for
+ * this (as "Ignore" and "Add to dictionary" used to) wiped its undo history.
+ */
+export const setSpellcheckWords = StateEffect.define<{
+  customWords: string[]
+  ignoredWords: string[]
+}>()
+
+export function createSpellcheckExtension(initialOpts: SpellcheckExtensionOptions) {
+  const field = StateField.define<{ opts: SpellcheckExtensionOptions; deco: DecorationSet }>({
     create(state) {
-      return buildSpellcheckDecorations(state, opts)
+      return { opts: initialOpts, deco: buildSpellcheckDecorations(state, initialOpts) }
     },
-    update(deco, tr) {
-      if (tr.docChanged) {
-        return buildSpellcheckDecorations(tr.state, opts)
+    update(value, tr) {
+      let opts = value.opts
+      for (const effect of tr.effects) {
+        if (effect.is(setSpellcheckWords)) opts = { ...opts, ...effect.value }
       }
-      return deco
+      if (tr.docChanged || opts !== value.opts) {
+        return { opts, deco: buildSpellcheckDecorations(tr.state, opts) }
+      }
+      return value
     },
-    provide: (f) => EditorView.decorations.from(f)
+    provide: (f) => EditorView.decorations.from(f, (value) => value.deco)
   })
 
   const domHandlers = EditorView.domEventHandlers({
     contextmenu: (event, view) => {
+      const opts = view.state.field(field).opts
       if (!opts.enabled || !opts.onContextMenuMisspelledWord) return false
       const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
       if (pos === null) return false
@@ -837,11 +851,8 @@ export function createSpellcheckExtension(opts: SpellcheckExtensionOptions) {
           const word = m[0]
           const from = line.from + start
           const to = line.from + end
-          const occKey = `${from}:${to}:${word.toLowerCase()}`
-          if ((opts.ignoredOccurrences || []).includes(occKey)) {
-            return false
-          }
-          if (!isWordSpelledCorrectly(word, opts.languages, opts.customWords)) {
+          const ignored = [...opts.customWords, ...(opts.ignoredWords || [])]
+          if (!isWordSpelledCorrectly(word, opts.languages, ignored)) {
             event.preventDefault()
             const detailed = getSpellingSuggestionsDetailed(word, opts.languages, 6)
             opts.onContextMenuMisspelledWord({

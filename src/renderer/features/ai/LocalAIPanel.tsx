@@ -18,6 +18,32 @@ import type {
   LocalAIModelInfo,
   WorkspaceRoot
 } from '../../../shared/types'
+import { AI_RESULT_NOT_PLACED_MESSAGE, canSubmitAIInstruction } from './ai-result-placement'
+import { normalizeAiEndpoint } from './ai-endpoint'
+
+/** Shown when an accepted result can't be placed: the selected text changed meanwhile. */
+const AIPlacementError: React.FC<{ onInsertAtCursor?: () => void; testIdPrefix: string }> = ({
+  onInsertAtCursor,
+  testIdPrefix
+}) => (
+  <div
+    role="alert"
+    data-testid={`${testIdPrefix}-placement-error`}
+    className="flex items-center justify-between gap-2 p-2 rounded-sm bg-secondary border border-subtle text-[11px] text-warning"
+  >
+    <span>{AI_RESULT_NOT_PLACED_MESSAGE}</span>
+    {onInsertAtCursor && (
+      <button
+        type="button"
+        data-testid={`${testIdPrefix}-insert-at-cursor-btn`}
+        onClick={onInsertAtCursor}
+        className="px-2 py-1 rounded-sm bg-accent text-white font-medium shrink-0"
+      >
+        Insert at cursor
+      </button>
+    )}
+  </div>
+)
 
 export const LocalAIPanel: React.FC<{
   settings: AppSettings
@@ -35,7 +61,9 @@ export const LocalAIPanel: React.FC<{
   onUpdateSettings: (partial: Partial<AppSettings>) => void
   onStartAIAction: (action: string, prompt: string, modelOverride?: string) => void
   onCancelStream: (requestId: string) => void
-  onAcceptDiff: (proposedText: string) => void
+  /** Returns false when the result couldn't be placed (the selected text changed). */
+  onAcceptDiff: (proposedText: string) => boolean
+  onInsertAtCursor?: (proposedText: string) => void
   onRejectDiff: () => void
   onOpenHelpAI?: () => void
   onOpenCitation?: (rootId: string, relativePath: string) => void
@@ -52,6 +80,7 @@ export const LocalAIPanel: React.FC<{
   onStartAIAction,
   onCancelStream,
   onAcceptDiff,
+  onInsertAtCursor,
   onRejectDiff,
   onOpenHelpAI,
   onOpenCitation,
@@ -81,6 +110,7 @@ export const LocalAIPanel: React.FC<{
   const [isSetupExpanded, setIsSetupExpanded] = useState(false)
   const [isHardwareAdvisorExpanded, setIsHardwareAdvisorExpanded] = useState(false)
   const [showOriginalInDiff, setShowOriginalInDiff] = useState(false)
+  const [diffNotPlaced, setDiffNotPlaced] = useState(false)
 
   useEffect(() => {
     setEndpointInput(settings.ai.endpoint)
@@ -88,6 +118,7 @@ export const LocalAIPanel: React.FC<{
 
   useEffect(() => {
     setShowOriginalInDiff(false)
+    setDiffNotPlaced(false)
   }, [pendingDiff?.requestId])
 
   useEffect(() => {
@@ -95,11 +126,14 @@ export const LocalAIPanel: React.FC<{
   }, [])
 
   const handleTestConnection = async () => {
-    if (endpointInput !== settings.ai.endpoint) {
+    // "127.0.0.1:11434" means http://127.0.0.1:11434; the settings only accept full URLs.
+    const endpoint = normalizeAiEndpoint(endpointInput)
+    if (endpoint !== endpointInput) setEndpointInput(endpoint)
+    if (endpoint !== settings.ai.endpoint) {
       await onUpdateSettings({
         ai: {
           ...settings.ai,
-          endpoint: endpointInput
+          endpoint
         }
       })
     }
@@ -248,6 +282,15 @@ export const LocalAIPanel: React.FC<{
             </div>
           </div>
 
+          {diffNotPlaced && (
+            <AIPlacementError
+              testIdPrefix="ai-diff"
+              onInsertAtCursor={
+                onInsertAtCursor ? () => onInsertAtCursor(pendingDiff.proposedText) : undefined
+              }
+            />
+          )}
+
           <div className="flex items-center justify-end gap-2 pt-1">
             <button
               type="button"
@@ -262,7 +305,7 @@ export const LocalAIPanel: React.FC<{
               type="button"
               data-testid="ai-diff-accept-btn"
               disabled={pendingDiff.isStreaming || !pendingDiff.proposedText.trim()}
-              onClick={() => onAcceptDiff(pendingDiff.proposedText)}
+              onClick={() => setDiffNotPlaced(!onAcceptDiff(pendingDiff.proposedText))}
               className="flex items-center gap-1 px-2.5 py-1 rounded-sm bg-accent text-white font-medium disabled:opacity-50"
             >
               <Check className="w-3.5 h-3.5" />
@@ -333,7 +376,7 @@ export const LocalAIPanel: React.FC<{
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && customPrompt.trim()) {
+              if (e.key === 'Enter' && canSubmitAIInstruction(customPrompt, pendingDiff?.isStreaming)) {
                 onStartAIAction('custom', customPrompt.trim())
               }
             }}
@@ -667,8 +710,10 @@ export const AICustomInstructionDialogModal: React.FC<{
   } | null
   onSubmitInstruction: (instruction: string, targetText: string) => void
   onCancelStream: (requestId: string) => void
-  onAcceptResult: (proposedText: string, targetText: string) => void
-  onInsertBelowResult: (proposedText: string, targetText: string) => void
+  /** These return false when the result couldn't be placed (the selected text changed). */
+  onAcceptResult: (proposedText: string, targetText: string) => boolean
+  onInsertBelowResult: (proposedText: string, targetText: string) => boolean
+  onInsertAtCursor?: (proposedText: string) => void
   onClose: () => void
 }> = ({
   initialSelectedText,
@@ -678,20 +723,27 @@ export const AICustomInstructionDialogModal: React.FC<{
   onCancelStream,
   onAcceptResult,
   onInsertBelowResult,
+  onInsertAtCursor,
   onClose
 }) => {
   const [instruction, setInstruction] = useState('')
   const [targetText, setTargetText] = useState(initialSelectedText)
   const [hasSubmitted, setHasSubmitted] = useState(false)
   const [copiedResult, setCopiedResult] = useState(false)
+  const [resultNotPlaced, setResultNotPlaced] = useState(false)
 
   useEffect(() => {
     setTargetText(initialSelectedText)
   }, [initialSelectedText])
 
+  useEffect(() => {
+    setResultNotPlaced(false)
+  }, [pendingDiff?.requestId])
+
   const handleSubmit = () => {
+    // Enter must not start a second request while one is still streaming (like the Run button).
+    if (!canSubmitAIInstruction(instruction, pendingDiff?.isStreaming)) return
     const trimmed = instruction.trim()
-    if (!trimmed) return
     setHasSubmitted(true)
     onSubmitInstruction(trimmed, targetText)
   }
@@ -842,6 +894,15 @@ export const AICustomInstructionDialogModal: React.FC<{
                   (pendingDiff.isStreaming ? 'Generating response…' : '')}
               </div>
 
+              {resultNotPlaced && (
+                <AIPlacementError
+                  testIdPrefix="ai-custom-dialog"
+                  onInsertAtCursor={
+                    onInsertAtCursor ? () => onInsertAtCursor(pendingDiff.proposedText) : undefined
+                  }
+                />
+              )}
+
               <div className="flex items-center justify-between pt-1">
                 <button
                   type="button"
@@ -863,7 +924,9 @@ export const AICustomInstructionDialogModal: React.FC<{
                     type="button"
                     data-testid="ai-custom-dialog-insert-below-btn"
                     disabled={pendingDiff.isStreaming || !pendingDiff.proposedText.trim()}
-                    onClick={() => onInsertBelowResult(pendingDiff.proposedText, targetText)}
+                    onClick={() =>
+                      setResultNotPlaced(!onInsertBelowResult(pendingDiff.proposedText, targetText))
+                    }
                     className="px-2.5 py-1 rounded-sm bg-secondary border border-subtle text-primary hover:border-accent font-medium disabled:opacity-50"
                   >
                     Insert Below Selection
@@ -872,7 +935,9 @@ export const AICustomInstructionDialogModal: React.FC<{
                     type="button"
                     data-testid="ai-custom-dialog-accept-btn"
                     disabled={pendingDiff.isStreaming || !pendingDiff.proposedText.trim()}
-                    onClick={() => onAcceptResult(pendingDiff.proposedText, targetText)}
+                    onClick={() =>
+                      setResultNotPlaced(!onAcceptResult(pendingDiff.proposedText, targetText))
+                    }
                     className="px-3 py-1 rounded-sm bg-accent text-white font-semibold hover:opacity-95 flex items-center gap-1 disabled:opacity-50 shadow-xs"
                   >
                     <Check className="w-3.5 h-3.5" />
