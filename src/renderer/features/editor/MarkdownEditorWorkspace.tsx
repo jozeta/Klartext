@@ -70,6 +70,7 @@ import {
 } from './live-preview-extension'
 import {
   createSpellcheckExtension,
+  setSpellcheckWords,
   SPELL_LANGUAGE_LABELS,
   type SpellSuggestionItem,
   type SupportedSpellLanguage
@@ -514,7 +515,8 @@ export const MarkdownEditorWorkspace: React.FC<{
   } | null>(null)
 
   // Right-click Spellcheck Context Menu state & Ignored Occurrences / Session Dictionary
-  const [ignoredSpellOccurrences, setIgnoredSpellOccurrences] = useState<string[]>([])
+  // Words the user chose to ignore ("Ignore"), per document for this session.
+  const [ignoredSpellWordsByDoc, setIgnoredSpellWordsByDoc] = useState<Record<string, string[]>>({})
   const [sessionIgnoredWords, setSessionIgnoredWords] = useState<string[]>([])
   const [spellContextMenu, setSpellContextMenu] = useState<{
     word: string
@@ -1418,6 +1420,7 @@ export const MarkdownEditorWorkspace: React.FC<{
 
   const combinedCustomWords = [...customDictionaryWords, ...sessionIgnoredWords]
   const tabCacheKey = `${rootId}::${relativePath}`
+  const ignoredSpellWords = ignoredSpellWordsByDoc[tabCacheKey] ?? []
 
   // Initialize or reconfigure CodeMirror 6
   useEffect(() => {
@@ -1790,7 +1793,7 @@ export const MarkdownEditorWorkspace: React.FC<{
           enabled: spellcheckEnabled && !isVisualAssetFile,
           languages: spellcheckLanguages,
           customWords: combinedCustomWords,
-          ignoredOccurrences: ignoredSpellOccurrences,
+          ignoredWords: ignoredSpellWords,
           onContextMenuMisspelledWord: (info) => {
             setSpellContextMenu(info)
           }
@@ -2172,8 +2175,6 @@ export const MarkdownEditorWorkspace: React.FC<{
     wordWrap,
     spellcheckEnabled,
     spellcheckLanguages.join(','),
-    combinedCustomWords.join(','),
-    ignoredSpellOccurrences.join(','),
     isVisualAssetFile,
     isSvgFile,
     showRawSvgSource
@@ -2188,6 +2189,18 @@ export const MarkdownEditorWorkspace: React.FC<{
     const sync = externalSyncTransaction(view.state, content)
     if (sync) view.dispatch(sync)
   }, [content])
+
+  // Dictionary and ignored words change inside the running editor (keeps undo history);
+  // spellWordsKey stands for both lists.
+  const spellWordsKey = `${combinedCustomWords.join(',')}|${ignoredSpellWords.join(',')}`
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: setSpellcheckWords.of({
+        customWords: combinedCustomWords,
+        ignoredWords: ignoredSpellWords
+      })
+    })
+  }, [spellWordsKey])
 
   const executeFormat = (
     cmd: Parameters<typeof applyMarkdownFormatCommand>[1]
@@ -3219,10 +3232,14 @@ export const MarkdownEditorWorkspace: React.FC<{
             type="button"
             data-testid="spellcheck-ignore-word-btn"
             onClick={() => {
-              const occKey = `${spellContextMenu.from}:${spellContextMenu.to}:${spellContextMenu.word.toLowerCase()}`
-              setIgnoredSpellOccurrences((prev) =>
-                prev.includes(occKey) ? prev : [...prev, occKey]
-              )
+              // Ignored by word (in this document), not by position: offsets shift with edits.
+              const lower = spellContextMenu.word.toLowerCase()
+              setIgnoredSpellWordsByDoc((prev) => {
+                const current = prev[tabCacheKey] ?? []
+                return current.includes(lower)
+                  ? prev
+                  : { ...prev, [tabCacheKey]: [...current, lower] }
+              })
               setSpellContextMenu(null)
             }}
             className="w-full text-left px-3 py-1.5 hover:bg-secondary text-primary font-medium"
