@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   MousePointer,
   Square,
@@ -20,6 +20,20 @@ import {
   DIAGRAM_PALETTE_ITEMS,
   StructuredMermaidVisualBuilder
 } from './MermaidVisualParsers'
+import {
+  VISUAL_EDITOR_UNSUPPORTED_NOTICE,
+  analyzeVisualRoundTrip,
+  detectMermaidDiagramType,
+  generateMermaidFromVisualGraph,
+  isHorizontalDirection,
+  parseMermaidToVisualGraph,
+  resolveBuilderOutput,
+  type VisualMermaidDirection,
+  type VisualMermaidEdge,
+  type VisualMermaidEdgeStyle,
+  type VisualMermaidNode,
+  type VisualMermaidNodeShape
+} from './mermaid-model'
 import { sanitizeMermaidSvg } from '../../security/sanitize-markup'
 
 let mermaidModulePromise: Promise<typeof import('mermaid').default> | null = null
@@ -205,31 +219,18 @@ export const MermaidDiagramWidget: React.FC<{
  * VISUAL MERMAID DIAGRAM STUDIO (Mermaid Live Editor + 2D Visual Node Builder)
  * ============================================================================ */
 
-export type VisualMermaidNodeShape =
-  | 'rect'
-  | 'round'
-  | 'diamond'
-  | 'cylinder'
-  | 'circle'
-  | 'subroutine'
-  | 'hexagon'
-export type VisualMermaidEdgeStyle = '-->' | '-.->' | '==>' | '<-->' | '---'
-
-export interface VisualMermaidNode {
-  id: string
-  label: string
-  shape: VisualMermaidNodeShape
-  x: number
-  y: number
-}
-
-export interface VisualMermaidEdge {
-  id: string
-  from: string
-  to: string
-  style: VisualMermaidEdgeStyle
-  label: string
-}
+export {
+  detectMermaidDiagramType,
+  generateMermaidFromVisualGraph,
+  parseMermaidToVisualGraph
+} from './mermaid-model'
+export type {
+  VisualMermaidDirection,
+  VisualMermaidEdge,
+  VisualMermaidEdgeStyle,
+  VisualMermaidNode,
+  VisualMermaidNodeShape
+} from './mermaid-model'
 
 export interface MermaidDiagramPreset {
   id: string
@@ -273,11 +274,10 @@ export const MERMAID_DIAGRAM_PRESETS: MermaidDiagramPreset[] = [
     App->>+AI: POST /api/chat (Stream)
     AI-->>-App: NDJSON Token Stream
     App-->>-User: Render Inline Diff Proposal
-    opt Accepted by User
-        User->>App: Commit & Sync Workspace
-        App->>Git: git pull --rebase && git push
-        Git-->>App: 200 OK (Synced)
-    end`,
+    User->>App: Commit & Sync Workspace
+    App->>Git: git pull --rebase && git push
+    Git-->>App: 200 OK (Synced)
+    Note over App,Git: Each root syncs on its own queue`,
     snippets: [
       { label: '+ Participant', snippet: '\n    participant Svc as Auth Service' },
       { label: '+ Sync Call', snippet: '\n    App->>+Svc: Request Token\n    Svc-->>-App: JWT Response' },
@@ -720,6 +720,18 @@ const ShapeStencilIcon: React.FC<{ shape: VisualMermaidNodeShape; className?: st
           <line x1="18.5" y1="2.5" x2="18.5" y2="15.5" stroke="currentColor" strokeWidth="1.8" />
         </svg>
       )
+    case 'asymmetric':
+      return (
+        <svg viewBox="0 0 24 18" fill="none" className={className}>
+          <polygon
+            points="2,2.5 22,2.5 22,15.5 2,15.5 7,9"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            fill="currentColor"
+            fillOpacity="0.14"
+          />
+        </svg>
+      )
     case 'hexagon':
       return (
         <svg viewBox="0 0 24 18" fill="none" className={className}>
@@ -788,249 +800,6 @@ const ArrowStyleIcon: React.FC<{ style: VisualMermaidEdgeStyle; className?: stri
           <circle cx="24" cy="7" r="2" fill="currentColor" />
         </svg>
       )
-  }
-}
-
-/**
- * Strips YAML frontmatter (`---\n...\n---`) and `%%{init: ...}%%` directives
- * to inspect the first Mermaid diagram keyword.
- */
-export function detectMermaidDiagramType(code?: string): string {
-  if (!code || !code.trim()) return 'flowchart'
-  const withoutFrontmatter = code
-    .trim()
-    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
-    .replace(/^%%\{[\s\S]*?\}%%\r?\n?/, '')
-    .trim()
-  const firstLine =
-    withoutFrontmatter
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l.length > 0 && !l.startsWith('%%')) || ''
-
-  if (/^(?:flowchart|graph)\b/i.test(firstLine)) return 'flowchart'
-  if (/^sequenceDiagram\b/i.test(firstLine)) return 'sequence'
-  if (/^architecture(?:-beta)?\b/i.test(firstLine)) return 'architecture'
-  if (/^block(?:-beta)?\b/i.test(firstLine)) return 'block'
-  if (/^kanban\b/i.test(firstLine)) return 'kanban'
-  if (/^erDiagram\b/i.test(firstLine)) return 'er'
-  if (/^stateDiagram(?:-v2)?\b/i.test(firstLine)) return 'state'
-  if (/^classDiagram\b/i.test(firstLine)) return 'class'
-  if (/^mindmap\b/i.test(firstLine)) return 'mindmap'
-  if (/^timeline\b/i.test(firstLine)) return 'timeline'
-  if (/^gitGraph\b/i.test(firstLine)) return 'gitGraph'
-  if (/^gantt\b/i.test(firstLine)) return 'gantt'
-  if (/^quadrantChart\b/i.test(firstLine)) return 'quadrant'
-  if (/^xychart(?:-beta)?\b/i.test(firstLine)) return 'xychart'
-  if (/^sankey(?:-beta)?\b/i.test(firstLine)) return 'sankey'
-  if (/^journey\b/i.test(firstLine)) return 'journey'
-  if (/^pie\b/i.test(firstLine)) return 'pie'
-  return 'custom'
-}
-
-export function generateMermaidFromVisualGraph(
-  direction: 'LR' | 'TD',
-  nodes: VisualMermaidNode[],
-  edges: VisualMermaidEdge[]
-): string {
-  const lines: string[] = [`flowchart ${direction}`]
-  for (const n of nodes) {
-    const safeLabel = n.label.replace(/"/g, "'")
-    let formatted = `${n.id}["${safeLabel}"]`
-    if (n.shape === 'round') formatted = `${n.id}("${safeLabel}")`
-    else if (n.shape === 'diamond') formatted = `${n.id}{"${safeLabel}"}`
-    else if (n.shape === 'cylinder') formatted = `${n.id}[("${safeLabel}")]`
-    else if (n.shape === 'circle') formatted = `${n.id}(("${safeLabel}"))`
-    else if (n.shape === 'subroutine') formatted = `${n.id}[["${safeLabel}"]]`
-    else if (n.shape === 'hexagon') formatted = `${n.id}{{"${safeLabel}"}}`
-    lines.push(`    ${formatted}`)
-  }
-  for (const e of edges) {
-    const cleanLabel = e.label.trim().replace(/"/g, "'")
-    if (cleanLabel) {
-      lines.push(`    ${e.from} ${e.style}|"${cleanLabel}"| ${e.to}`)
-    } else {
-      lines.push(`    ${e.from} ${e.style} ${e.to}`)
-    }
-  }
-  return lines.join('\n')
-}
-
-function parseNodeToken(rawToken: string): {
-  id: string
-  label?: string
-  shape?: VisualMermaidNodeShape
-} | null {
-  const token = rawToken.trim()
-  if (!token) return null
-
-  // Match ID[["Label"]] - subroutine
-  const subMatch = token.match(/^([A-Za-z0-9_-]+)\s*\[\[\s*"?([^"]*?)"?\s*\]\]$/)
-  if (subMatch) {
-    return { id: subMatch[1], label: subMatch[2], shape: 'subroutine' }
-  }
-
-  // Match ID{{"Label"}} - hexagon
-  const hexMatch = token.match(/^([A-Za-z0-9_-]+)\s*\{\{\s*"?([^"]*?)"?\s*\}\}$/)
-  if (hexMatch) {
-    return { id: hexMatch[1], label: hexMatch[2], shape: 'hexagon' }
-  }
-
-  // Match ID[("Label")] - cylinder
-  const cylMatch = token.match(/^([A-Za-z0-9_-]+)\s*\[\(\s*"?([^"]*?)"?\s*\)\]$/)
-  if (cylMatch) {
-    return { id: cylMatch[1], label: cylMatch[2], shape: 'cylinder' }
-  }
-
-  // Match ID(("Label")) - circle
-  const cirMatch = token.match(/^([A-Za-z0-9_-]+)\s*\(\(\s*"?([^"]*?)"?\s*\)\)$/)
-  if (cirMatch) {
-    return { id: cirMatch[1], label: cirMatch[2], shape: 'circle' }
-  }
-
-  // Match ID{"Label"} - diamond
-  const diaMatch = token.match(/^([A-Za-z0-9_-]+)\s*\{\s*"?([^"]*?)"?\s*\}$/)
-  if (diaMatch) {
-    return { id: diaMatch[1], label: diaMatch[2], shape: 'diamond' }
-  }
-
-  // Match ID("Label") - round
-  const rndMatch = token.match(/^([A-Za-z0-9_-]+)\s*\(\s*"?([^"]*?)"?\s*\)$/)
-  if (rndMatch) {
-    return { id: rndMatch[1], label: rndMatch[2], shape: 'round' }
-  }
-
-  // Match ID["Label"] - rect
-  const rectMatch = token.match(/^([A-Za-z0-9_-]+)\s*\[\s*"?([^"]*?)"?\s*\]$/)
-  if (rectMatch) {
-    return { id: rectMatch[1], label: rectMatch[2], shape: 'rect' }
-  }
-
-  // Bare node ID
-  const bareMatch = token.match(/^([A-Za-z0-9_-]+)$/)
-  if (bareMatch) {
-    return { id: bareMatch[1] }
-  }
-
-  return null
-}
-
-export function parseMermaidToVisualGraph(code?: string): {
-  direction: 'LR' | 'TD'
-  nodes: VisualMermaidNode[]
-  edges: VisualMermaidEdge[]
-} {
-  const emptyGraph: {
-    direction: 'LR' | 'TD'
-    nodes: VisualMermaidNode[]
-    edges: VisualMermaidEdge[]
-  } = {
-    direction: 'LR',
-    nodes: [],
-    edges: []
-  }
-
-  if (!code || !code.trim()) return emptyGraph
-  if (detectMermaidDiagramType(code) !== 'flowchart') {
-    return emptyGraph
-  }
-
-  let direction: 'LR' | 'TD' = 'LR'
-  const nodeMap = new Map<
-    string,
-    { id: string; label: string; shape: VisualMermaidNodeShape }
-  >()
-  const edges: VisualMermaidEdge[] = []
-
-  const upsertNode = (parsed: {
-    id: string
-    label?: string
-    shape?: VisualMermaidNodeShape
-  }) => {
-    const existing = nodeMap.get(parsed.id)
-    if (!existing) {
-      nodeMap.set(parsed.id, {
-        id: parsed.id,
-        label: parsed.label || parsed.id,
-        shape: parsed.shape || 'rect'
-      })
-    } else {
-      if (parsed.label) existing.label = parsed.label
-      if (parsed.shape) existing.shape = parsed.shape
-    }
-  }
-
-  const lines = code
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('%%'))
-
-  for (const line of lines) {
-    const dirMatch = line.match(/^(?:flowchart|graph)\s+(LR|TD|TB|RL|BT)/i)
-    if (dirMatch) {
-      const d = dirMatch[1].toUpperCase()
-      direction = d === 'TD' || d === 'TB' || d === 'BT' ? 'TD' : 'LR'
-      continue
-    }
-
-    // Check if line contains an edge arrow: <--> , --> , -.-> , ==> , --- with optional |"label"|
-    const edgeMatch = line.match(
-      /^(.+?)\s*(<-->|-->|-\.->|==>|---)\s*(?:\|\s*"?([^"|]*?)"?\s*\|\s*)?(.+)$/
-    )
-    if (edgeMatch) {
-      const [, leftRaw, arrowRaw, edgeLabelRaw, rightRaw] = edgeMatch
-      const leftNode = parseNodeToken(leftRaw)
-      const rightNode = parseNodeToken(rightRaw)
-      if (leftNode && rightNode) {
-        upsertNode(leftNode)
-        upsertNode(rightNode)
-        edges.push({
-          id: `E${edges.length + 1}`,
-          from: leftNode.id,
-          to: rightNode.id,
-          style: arrowRaw as VisualMermaidEdgeStyle,
-          label: (edgeLabelRaw || '').trim()
-        })
-        continue
-      }
-    }
-
-    // Otherwise check standalone node definition
-    const standalone = parseNodeToken(line)
-    if (standalone) {
-      upsertNode(standalone)
-    }
-  }
-
-  if (nodeMap.size === 0) {
-    return { ...emptyGraph, direction }
-  }
-
-  const nodeArray = Array.from(nodeMap.values())
-  const positionedNodes: VisualMermaidNode[] = nodeArray.map((n, idx) => {
-    if (direction === 'LR') {
-      const col = idx % 3
-      const row = Math.floor(idx / 3)
-      return {
-        ...n,
-        x: 60 + col * 220,
-        y: 60 + row * 115
-      }
-    } else {
-      const col = idx % 2
-      const row = Math.floor(idx / 2)
-      return {
-        ...n,
-        x: 140 + col * 250,
-        y: 45 + row * 95
-      }
-    }
-  })
-
-  return {
-    direction,
-    nodes: positionedNodes,
-    edges
   }
 }
 
@@ -1104,7 +873,7 @@ export const VisualMermaidBuilderModal: React.FC<{
   const initialGraph = parseMermaidToVisualGraph(initialCode)
 
   const [activePresetId, setActivePresetId] = useState<string>(initialDetectedType)
-  const [direction, setDirection] = useState<'LR' | 'TD'>(initialGraph.direction)
+  const [direction, setDirection] = useState<VisualMermaidDirection>(initialGraph.direction)
   const [nodes, setNodes] = useState<VisualMermaidNode[]>(initialGraph.nodes)
   const [edges, setEdges] = useState<VisualMermaidEdge[]>(initialGraph.edges)
 
@@ -1119,9 +888,17 @@ export const VisualMermaidBuilderModal: React.FC<{
       initialGraph.edges
     )
   })
+  // An existing diagram starts from its own source: the canvas only regenerates code after a
+  // canvas edit, so opening and inserting never rewrites what the user wrote.
   const [isCodeManuallyEdited, setIsCodeManuallyEdited] = useState<boolean>(
-    () => initialDetectedType !== 'flowchart'
+    () => initialDetectedType !== 'flowchart' || Boolean(initialCode && initialCode.trim())
   )
+  // Whether anything was changed in the builder; until then Insert / Update writes initialCode.
+  const [hasEdits, setHasEdits] = useState<boolean>(false)
+  const markCanvasEdited = () => {
+    setHasEdits(true)
+    setIsCodeManuallyEdited(false)
+  }
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     initialGraph.nodes[0]?.id || null
@@ -1266,9 +1043,10 @@ export const VisualMermaidBuilderModal: React.FC<{
     setEdges(parsed.edges)
     setSelectedNodeId(parsed.nodes[0]?.id || null)
     setSelectedEdgeId(null)
+    setHasEdits(false)
     if (initialCode && initialCode.trim()) {
       setCustomCode(initialCode.trim())
-      setIsCodeManuallyEdited(detected !== 'flowchart')
+      setIsCodeManuallyEdited(true)
     } else {
       setCustomCode(generateMermaidFromVisualGraph(parsed.direction, parsed.nodes, parsed.edges))
       setIsCodeManuallyEdited(false)
@@ -1330,6 +1108,7 @@ export const VisualMermaidBuilderModal: React.FC<{
   }, [effectiveMermaidCode, isCodeManuallyEdited, nodes.length, theme, previewMermaidTheme])
 
   const selectDiagramPreset = (preset: MermaidDiagramPreset) => {
+    setHasEdits(true)
     setActivePresetId(preset.id)
     setPreviewZoom(1)
     setPreviewPan({ x: 0, y: 0 })
@@ -1351,6 +1130,7 @@ export const VisualMermaidBuilderModal: React.FC<{
   }
 
   const handleCodeEditorChange = (nextCode: string) => {
+    setHasEdits(true)
     setCustomCode(nextCode)
     const detected = detectMermaidDiagramType(nextCode)
     setActivePresetId(detected)
@@ -1399,7 +1179,8 @@ export const VisualMermaidBuilderModal: React.FC<{
       cylinder: `Database ${nextIdx}`,
       circle: `Event ${nextIdx}`,
       subroutine: `Subroutine ${nextIdx}`,
-      hexagon: `Prepare ${nextIdx}`
+      hexagon: `Prepare ${nextIdx}`,
+      asymmetric: `Flag ${nextIdx}`
     }
     const col = nodes.length % 3
     const row = Math.floor(nodes.length / 3)
@@ -1412,7 +1193,7 @@ export const VisualMermaidBuilderModal: React.FC<{
       x: Math.max(16, snapCoord(rawX)),
       y: Math.max(16, snapCoord(rawY))
     }
-    setIsCodeManuallyEdited(false)
+    markCanvasEdited()
     setActivePresetId('flowchart')
     setNodes((prev) => [...prev, newNode])
     if (connectFromNodeId) {
@@ -1429,12 +1210,12 @@ export const VisualMermaidBuilderModal: React.FC<{
     setSelectedEdgeId(null)
   }
 
-  const autoLayoutNodes = (targetDir: 'LR' | 'TD' = direction) => {
-    setIsCodeManuallyEdited(false)
+  const autoLayoutNodes = (targetDir: VisualMermaidDirection = direction) => {
+    markCanvasEdited()
     setDirection(targetDir)
     setNodes((prev) =>
       prev.map((n, idx) => {
-        if (targetDir === 'LR') {
+        if (isHorizontalDirection(targetDir)) {
           const col = idx % 3
           const row = Math.floor(idx / 3)
           return { ...n, x: 64 + col * 224, y: 64 + row * 112 }
@@ -1455,7 +1236,7 @@ export const VisualMermaidBuilderModal: React.FC<{
     }
     if (!draggingNodeRef.current) return
     const { id, offsetX, offsetY } = draggingNodeRef.current
-    setIsCodeManuallyEdited(false)
+    markCanvasEdited()
     setNodes((prev) =>
       prev.map((n) =>
         n.id === id
@@ -1482,7 +1263,7 @@ export const VisualMermaidBuilderModal: React.FC<{
       style: edgeStyleToCreate,
       label: ''
     }
-    setIsCodeManuallyEdited(false)
+    markCanvasEdited()
     setEdges((prev) => [...prev, newEdge])
     setSelectedEdgeId(newEdge.id)
     setSelectedNodeId(null)
@@ -1504,7 +1285,29 @@ export const VisualMermaidBuilderModal: React.FC<{
   const connectOriginNode = nodes.find((n) => n.id === connectSourceId) || null
   const currentPreset =
     MERMAID_DIAGRAM_PRESETS.find((p) => p.id === activePresetId) || MERMAID_DIAGRAM_PRESETS[0]
-  const isFlowchartMode = activePresetId === 'flowchart'
+  // Code-only mode: the visual model cannot hold this source, so regenerating it would lose parts.
+  const visualRoundTrip = useMemo(
+    () => analyzeVisualRoundTrip(activePresetId, effectiveMermaidCode),
+    [activePresetId, effectiveMermaidCode]
+  )
+  const isVisualLocked = !visualRoundTrip.lossless
+  const isFlowchartMode = activePresetId === 'flowchart' && !isVisualLocked
+  const isCodeDrawerVisible = isCodeDrawerOpen || isVisualLocked
+  const visualLockedNotice = (
+    <div
+      data-testid="mermaid-visual-locked-notice"
+      role="status"
+      className="flex flex-col gap-1 text-xs text-primary"
+    >
+      <span className="font-medium">{VISUAL_EDITOR_UNSUPPORTED_NOTICE}</span>
+      {visualRoundTrip.problems.length > 0 && (
+        <span className="text-muted font-mono text-[11px] truncate">
+          {visualRoundTrip.problems.slice(0, 3).join(' · ')}
+          {visualRoundTrip.problems.length > 3 ? ' …' : ''}
+        </span>
+      )}
+    </div>
+  )
 
   const shapeStencilButtons: {
     shape: VisualMermaidNodeShape
@@ -1518,7 +1321,8 @@ export const VisualMermaidBuilderModal: React.FC<{
     { shape: 'cylinder', testId: 'mermaid-add-cylinder', label: 'Database', hint: 'Database Cylinder [("...")]' },
     { shape: 'circle', testId: 'mermaid-add-circle', label: 'Circle', hint: 'Circle Event Node (("..."))' },
     { shape: 'subroutine', testId: 'mermaid-add-subroutine', label: 'Subroutine', hint: 'Subroutine [["..."]]' },
-    { shape: 'hexagon', testId: 'mermaid-add-hexagon', label: 'Hexagon', hint: 'Preparation Hexagon {{"..."}}' }
+    { shape: 'hexagon', testId: 'mermaid-add-hexagon', label: 'Hexagon', hint: 'Preparation Hexagon {{"..."}}' },
+    { shape: 'asymmetric', testId: 'mermaid-add-asymmetric', label: 'Flag', hint: 'Asymmetric Flag >"..."]' }
   ]
 
   const arrowStyleButtons: {
@@ -1649,7 +1453,9 @@ export const VisualMermaidBuilderModal: React.FC<{
               type="button"
               data-testid="mermaid-builder-insert-btn"
               onClick={() => {
-                onInsertOrUpdateMermaid(effectiveMermaidCode)
+                onInsertOrUpdateMermaid(
+                  resolveBuilderOutput({ initialCode, hasEdits, effectiveCode: effectiveMermaidCode })
+                )
                 onClose()
               }}
               className="flex items-center gap-1 px-3 py-1 text-xs font-medium rounded-sm bg-accent text-white hover:opacity-90 shadow-2xs"
@@ -1702,7 +1508,9 @@ export const VisualMermaidBuilderModal: React.FC<{
           data-testid="mermaid-draggable-palette"
           className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-app border-b border-subtle text-xs shrink-0"
         >
-          {isFlowchartMode ? (
+          {isVisualLocked ? (
+            visualLockedNotice
+          ) : isFlowchartMode ? (
             <>
               {/* Shape Stencil Buttons with SVG Shape Icons */}
               <div className="flex items-center gap-1 flex-wrap">
@@ -1745,7 +1553,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                         onClick={() => {
                           setEdgeStyleToCreate(arr.style)
                           if (selectedEdgeId) {
-                            setIsCodeManuallyEdited(false)
+                            markCanvasEdited()
                             setEdges((prev) =>
                               prev.map((ed) =>
                                 ed.id === selectedEdgeId ? { ...ed, style: arr.style } : ed
@@ -1793,15 +1601,18 @@ export const VisualMermaidBuilderModal: React.FC<{
                 <select
                   value={direction}
                   onChange={(e) => {
-                    const nextDir = e.target.value as 'LR' | 'TD'
-                    setIsCodeManuallyEdited(false)
+                    const nextDir = e.target.value as VisualMermaidDirection
+                    markCanvasEdited()
                     setDirection(nextDir)
                   }}
                   className="px-2 py-1 rounded-sm bg-panel border border-subtle text-primary font-medium"
                   title="Flowchart Orientation"
                 >
                   <option value="LR">⇄ Left → Right (LR)</option>
+                  <option value="RL">⇆ Right → Left (RL)</option>
                   <option value="TD">⇅ Top → Down (TD)</option>
+                  {direction === 'TB' && <option value="TB">⇅ Top → Bottom (TB)</option>}
+                  <option value="BT">⇅ Bottom → Top (BT)</option>
                 </select>
 
                 <button
@@ -1891,7 +1702,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                   data-testid="mermaid-node-label-input"
                   value={selectedNode.label}
                   onChange={(e) => {
-                    setIsCodeManuallyEdited(false)
+                    markCanvasEdited()
                     setNodes((prev) =>
                       prev.map((n) =>
                         n.id === selectedNode.id ? { ...n, label: e.target.value } : n
@@ -1907,7 +1718,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                       key={sh.shape}
                       type="button"
                       onClick={() => {
-                        setIsCodeManuallyEdited(false)
+                        markCanvasEdited()
                         setNodes((prev) =>
                           prev.map((n) =>
                             n.id === selectedNode.id ? { ...n, shape: sh.shape } : n
@@ -1932,8 +1743,9 @@ export const VisualMermaidBuilderModal: React.FC<{
                   type="button"
                   data-testid="mermaid-quick-chain-node-btn"
                   onClick={() => {
-                    const offsetX = direction === 'LR' ? selectedNode.x + 210 : selectedNode.x
-                    const offsetY = direction === 'TD' ? selectedNode.y + 105 : selectedNode.y
+                    const horizontal = isHorizontalDirection(direction)
+                    const offsetX = horizontal ? selectedNode.x + 210 : selectedNode.x
+                    const offsetY = horizontal ? selectedNode.y : selectedNode.y + 105
                     addNode(selectedNode.shape, offsetX, offsetY, selectedNode.id)
                   }}
                   className="px-2.5 py-0.5 rounded-sm bg-accent/15 border border-accent/40 text-accent hover:bg-accent hover:text-white font-medium transition-colors"
@@ -1944,7 +1756,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
-                    setIsCodeManuallyEdited(false)
+                    markCanvasEdited()
                     setNodes((prev) => prev.filter((n) => n.id !== selectedNode.id))
                     setEdges((prev) =>
                       prev.filter(
@@ -1975,7 +1787,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                   value={selectedEdge.label}
                   placeholder="Optional connector label..."
                   onChange={(e) => {
-                    setIsCodeManuallyEdited(false)
+                    markCanvasEdited()
                     setEdges((prev) =>
                       prev.map((ed) =>
                         ed.id === selectedEdge.id ? { ...ed, label: e.target.value } : ed
@@ -1987,7 +1799,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
-                    setIsCodeManuallyEdited(false)
+                    markCanvasEdited()
                     setEdges((prev) =>
                       prev.map((ed) =>
                         ed.id === selectedEdge.id
@@ -2005,7 +1817,7 @@ export const VisualMermaidBuilderModal: React.FC<{
               <button
                 type="button"
                 onClick={() => {
-                  setIsCodeManuallyEdited(false)
+                  markCanvasEdited()
                   setEdges((prev) => prev.filter((ed) => ed.id !== selectedEdge.id))
                   setSelectedEdgeId(null)
                 }}
@@ -2040,7 +1852,11 @@ export const VisualMermaidBuilderModal: React.FC<{
             style={{ width: `${leftPanePercent}%` }}
             className="flex flex-col min-w-[260px] min-h-0 h-full p-3 pr-1.5 gap-2"
           >
-            {isFlowchartMode ? (
+            {isVisualLocked ? (
+              <div className="flex flex-1 min-h-[160px] items-center justify-center p-6 bg-panel border border-subtle rounded-md text-center">
+                {visualLockedNotice}
+              </div>
+            ) : isFlowchartMode ? (
               <div className="flex flex-col flex-1 min-h-[160px] bg-panel border border-subtle rounded-md overflow-hidden shadow-2xs">
                 {/* 2D Visual Canvas Viewport Toolbar (Select/Pan Tools, Zoom Controls, Snap Grid) */}
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-secondary/60 border-b border-subtle text-[11px] shrink-0">
@@ -2417,6 +2233,13 @@ export const VisualMermaidBuilderModal: React.FC<{
                                 stroke={strokeCol}
                                 strokeWidth={strokeW}
                               />
+                            ) : node.shape === 'asymmetric' ? (
+                              <polygon
+                                points={`${node.x},${node.y} ${node.x + w},${node.y} ${node.x + w},${node.y + h} ${node.x},${node.y + h} ${node.x + 14},${node.y + h / 2}`}
+                                fill={fillCol}
+                                stroke={strokeCol}
+                                strokeWidth={strokeW}
+                              />
                             ) : node.shape === 'circle' ? (
                               <ellipse
                                 cx={node.x + w / 2}
@@ -2557,7 +2380,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                             autoFocus
                             value={target.label}
                             onChange={(e) => {
-                              setIsCodeManuallyEdited(false)
+                              markCanvasEdited()
                               setNodes((prev) =>
                                 prev.map((n) =>
                                   n.id === target.id ? { ...n, label: e.target.value } : n
@@ -2596,7 +2419,7 @@ export const VisualMermaidBuilderModal: React.FC<{
                             placeholder="Connector label..."
                             value={targetEd.label}
                             onChange={(e) => {
-                              setIsCodeManuallyEdited(false)
+                              markCanvasEdited()
                               setEdges((prev) =>
                                 prev.map((ed) =>
                                   ed.id === targetEd.id ? { ...ed, label: e.target.value } : ed
@@ -2631,7 +2454,7 @@ export const VisualMermaidBuilderModal: React.FC<{
             )}
 
             {/* Vertical Drag Splitter for Mermaid Code Drawer */}
-            {isCodeDrawerOpen && (
+            {isCodeDrawerVisible && (
               <div
                 data-testid="mermaid-split-divider-vertical"
                 onMouseDown={(e) => {
@@ -2651,9 +2474,9 @@ export const VisualMermaidBuilderModal: React.FC<{
 
             {/* Resizable & Collapsible Two-Way Synced Mermaid Code Editor */}
             <div
-              style={{ height: isCodeDrawerOpen ? `${codeDrawerHeight}px` : '0px' }}
+              style={{ height: isCodeDrawerVisible ? `${codeDrawerHeight}px` : '0px' }}
               className={`flex flex-col space-y-1 shrink-0 overflow-hidden transition-all ${
-                isCodeDrawerOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                isCodeDrawerVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
               }`}
             >
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-muted shrink-0">

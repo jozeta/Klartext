@@ -1,4 +1,13 @@
 import React, { useState } from 'react'
+import {
+  KANBAN_PRIORITIES,
+  SEQ_BASE_ARROWS,
+  buildKanbanCode,
+  buildSequenceCode,
+  parseKanbanCode,
+  parseSequenceCode,
+  type SeqArrow
+} from './mermaid-model'
 
 export interface PaletteItemDef {
   id: string
@@ -88,205 +97,20 @@ export const DIAGRAM_PALETTE_ITEMS: Record<string, PaletteItemDef[]> = {
  * PARSERS & GENERATORS FOR ALL STRUCTURED DIAGRAM TYPES
  * ============================================================================ */
 
-// 1. SEQUENCE DIAGRAM
-export interface SeqParticipant {
-  id: string
-  kind: 'actor' | 'participant'
-  alias: string
-  label: string
-}
-export interface SeqStep {
-  id: string
-  kind: 'message' | 'note'
-  from: string
-  to: string
-  arrow: '->>' | '-->>' | '->>+' | '-->>-' | '-x'
-  text: string
-}
-export function parseSequenceCode(code: string): {
-  autonumber: boolean
-  participants: SeqParticipant[]
-  steps: SeqStep[]
-} {
-  const lines = code.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-  let autonumber = false
-  const participants: SeqParticipant[] = []
-  const steps: SeqStep[] = []
-  const seenAliases = new Set<string>()
-
-  const ensureParticipant = (alias: string) => {
-    const clean = alias.replace(/^[+-]/, '').trim()
-    if (!clean || seenAliases.has(clean)) return
-    seenAliases.add(clean)
-    participants.push({
-      id: `p-${participants.length + 1}`,
-      kind: 'participant',
-      alias: clean,
-      label: clean
-    })
-  }
-
-  for (const line of lines) {
-    if (/^sequenceDiagram/i.test(line)) continue
-    if (/^autonumber\b/i.test(line)) {
-      autonumber = true
-      continue
-    }
-    const partMatch = line.match(/^(actor|participant)\s+([^\s]+)(?:\s+as\s+(.+))?$/i)
-    if (partMatch) {
-      const kind = partMatch[1].toLowerCase() === 'actor' ? 'actor' : 'participant'
-      const alias = partMatch[2].trim()
-      const label = (partMatch[3] || alias).trim()
-      if (!seenAliases.has(alias)) {
-        seenAliases.add(alias)
-        participants.push({ id: `p-${participants.length + 1}`, kind, alias, label })
-      }
-      continue
-    }
-    const noteMatch = line.match(/^Note\s+(?:over|right of|left of)\s+([^:]+):\s*(.+)$/i)
-    if (noteMatch) {
-      const targets = noteMatch[1].split(',').map((s) => s.trim())
-      steps.push({
-        id: `s-${steps.length + 1}`,
-        kind: 'note',
-        from: targets[0] || 'User',
-        to: targets[1] || targets[0] || 'User',
-        arrow: '->>',
-        text: noteMatch[2].trim()
-      })
-      continue
-    }
-    const msgMatch = line.match(/^([A-Za-z0-9_-]+)\s*(-->>-|->>\+|-->|-->>|->>|-x)\s*([+-]?[A-Za-z0-9_-]+)\s*:\s*(.+)$/)
-    if (msgMatch) {
-      let rawArrow = msgMatch[2]
-      let target = msgMatch[3]
-      if (target.startsWith('+') && rawArrow === '->>') {
-        rawArrow = '->>+'
-        target = target.slice(1)
-      } else if (target.startsWith('-') && rawArrow === '-->>') {
-        rawArrow = '-->>-'
-        target = target.slice(1)
-      }
-      ensureParticipant(msgMatch[1])
-      ensureParticipant(target)
-      steps.push({
-        id: `s-${steps.length + 1}`,
-        kind: 'message',
-        from: msgMatch[1],
-        to: target,
-        arrow: (['->>', '-->>', '->>+', '-->>-', '-x'].includes(rawArrow) ? rawArrow : '->>') as SeqStep['arrow'],
-        text: msgMatch[4].trim()
-      })
-    }
-  }
-
-  if (participants.length === 0) {
-    participants.push(
-      { id: 'p-1', kind: 'actor', alias: 'User', label: 'User' },
-      { id: 'p-2', kind: 'participant', alias: 'App', label: 'Klartext App' }
-    )
-  }
-  return { autonumber, participants, steps }
-}
-
-export function buildSequenceCode(
-  autonumber: boolean,
-  participants: SeqParticipant[],
-  steps: SeqStep[]
-): string {
-  const lines: string[] = ['sequenceDiagram']
-  if (autonumber) lines.push('    autonumber')
-  for (const p of participants) {
-    if (p.label && p.label !== p.alias) {
-      lines.push(`    ${p.kind} ${p.alias} as ${p.label}`)
-    } else {
-      lines.push(`    ${p.kind} ${p.alias}`)
-    }
-  }
-  for (const s of steps) {
-    if (s.kind === 'note') {
-      const span = s.to && s.to !== s.from ? `${s.from},${s.to}` : s.from
-      lines.push(`    Note over ${span}: ${s.text}`)
-    } else {
-      lines.push(`    ${s.from}${s.arrow}${s.to}: ${s.text}`)
-    }
-  }
-  return lines.join('\n')
-}
-
-// 2. KANBAN BOARD
-export interface KanbanCardItem {
-  id: string
-  title: string
-  assigned: string
-  priority: 'Very High' | 'High' | 'Normal' | 'Low'
-}
-export interface KanbanColItem {
-  id: string
-  name: string
-  cards: KanbanCardItem[]
-}
-export function parseKanbanCode(code: string): KanbanColItem[] {
-  const lines = code.split(/\r?\n/)
-  const cols: KanbanColItem[] = []
-  let currentCol: KanbanColItem | null = null
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim()
-    if (!trimmed || /^kanban\b/i.test(trimmed) || trimmed.startsWith('%%')) continue
-    const cardMatch = trimmed.match(/^\[([^\]]+)\](?:@\{([^}]*)\})?$/)
-    if (cardMatch) {
-      if (!currentCol) {
-        currentCol = { id: `col-${cols.length + 1}`, name: 'Backlog', cards: [] }
-        cols.push(currentCol)
-      }
-      const title = cardMatch[1].trim()
-      const meta = cardMatch[2] || ''
-      const assignedMatch = meta.match(/assigned:\s*"([^"]+)"/i)
-      const prioMatch = meta.match(/priority:\s*"([^"]+)"/i)
-      const rawPrio = prioMatch ? prioMatch[1] : 'Normal'
-      const priority = (['Very High', 'High', 'Normal', 'Low'].includes(rawPrio)
-        ? rawPrio
-        : 'Normal') as KanbanCardItem['priority']
-      currentCol.cards.push({
-        id: `card-${currentCol.id}-${currentCol.cards.length + 1}`,
-        title,
-        assigned: assignedMatch ? assignedMatch[1] : '',
-        priority
-      })
-    } else {
-      currentCol = {
-        id: `col-${cols.length + 1}`,
-        name: trimmed,
-        cards: []
-      }
-      cols.push(currentCol)
-    }
-  }
-  if (cols.length === 0) {
-    cols.push({
-      id: 'col-1',
-      name: 'Backlog',
-      cards: [{ id: 'card-1', title: 'New Task', assigned: 'team', priority: 'Normal' }]
-    })
-  }
-  return cols
-}
-
-export function buildKanbanCode(cols: KanbanColItem[]): string {
-  const lines: string[] = ['kanban']
-  for (const col of cols) {
-    lines.push(`  ${col.name.trim() || 'Column'}`)
-    for (const c of col.cards) {
-      const metaParts: string[] = []
-      if (c.assigned.trim()) metaParts.push(`assigned: "${c.assigned.trim()}"`)
-      if (c.priority) metaParts.push(`priority: "${c.priority}"`)
-      const metaSuffix = metaParts.length > 0 ? `@{ ${metaParts.join(', ')} }` : ''
-      lines.push(`    [${c.title.replace(/[[\]]/g, '') || 'Task'}]${metaSuffix}`)
-    }
-  }
-  return lines.join('\n')
-}
+// 1. SEQUENCE DIAGRAM and 2. KANBAN BOARD: pure models live in ./mermaid-model
+export {
+  buildKanbanCode,
+  buildSequenceCode,
+  parseKanbanCode,
+  parseSequenceCode
+} from './mermaid-model'
+export type {
+  KanbanCardItem,
+  KanbanColItem,
+  SeqArrow,
+  SeqParticipant,
+  SeqStep
+} from './mermaid-model'
 
 // 3. PACKET DIAGRAM
 export interface PacketFieldItem {
@@ -1147,6 +971,28 @@ export function buildMermaidFromVisualRows(
   return ''
 }
 
+const SEQ_ARROW_LABELS: Record<string, string> = {
+  '->>': '──▶ Solid Call (->>)',
+  '-->>': '- -▶ Dashed Reply (-->>)',
+  '->>+': '──▶+ Call & Activate',
+  '-->>-': '- -▶- Reply & Deactivate',
+  '->': '─── Solid Line (->)',
+  '-->': '- - Dotted Line (-->)',
+  '-x': '──✕ Solid Cross (-x)',
+  '--x': '- -✕ Dotted Cross (--x)',
+  '-)': '──) Async (-))',
+  '--)': '- -) Async Dotted (--))',
+  '<<->>': '◀──▶ Two-Way (<<->>)',
+  '<<-->>': '◀- -▶ Two-Way Dotted (<<-->>)'
+}
+const SEQ_ARROW_OPTIONS: { value: SeqArrow; label: string }[] = [
+  '->>',
+  '-->>',
+  '->>+',
+  '-->>-',
+  ...SEQ_BASE_ARROWS.filter((a) => a !== '->>' && a !== '-->>')
+].map((value) => ({ value: value as SeqArrow, label: SEQ_ARROW_LABELS[value] ?? value }))
+
 /* ============================================================================
  * GRAPHICAL DRAG-AND-DROP BUILDER COMPONENT FOR NON-FLOWCHART DIAGRAMS
  * ============================================================================ */
@@ -1213,7 +1059,7 @@ export const StructuredMermaidVisualBuilder: React.FC<{
         cols.push({
           id: `col-${Date.now()}`,
           name: `Stage ${cols.length + 1}`,
-          cards: [{ id: `c-${Date.now()}`, title: 'New Task Card', assigned: '', priority: 'Normal' }]
+          cards: [{ id: `c-${Date.now()}`, title: 'New Task Card', assigned: '', priority: '' }]
         })
       } else {
         const targetCol = cols[0] || { id: 'col-1', name: 'Backlog', cards: [] }
@@ -1222,7 +1068,7 @@ export const StructuredMermaidVisualBuilder: React.FC<{
           id: `c-${Date.now()}`,
           title: payload === 'card-high' ? 'High Priority Deliverable' : 'New Task Item',
           assigned: 'team',
-          priority: payload === 'card-high' ? 'High' : 'Normal'
+          priority: payload === 'card-high' ? 'High' : ''
         })
       }
       onChangeCode(buildKanbanCode(cols))
@@ -1606,18 +1452,21 @@ export const StructuredMermaidVisualBuilder: React.FC<{
                     onChange={(e) => {
                       const next = steps.map((st, i) =>
                         i === idx
-                          ? { ...st, arrow: e.target.value as SeqStep['arrow'] }
+                          ? { ...st, arrow: e.target.value as SeqArrow }
                           : st
                       )
                       onChangeCode(buildSequenceCode(autonumber, participants, next))
                     }}
                     className="px-1.5 py-1 rounded-sm bg-panel border border-subtle text-accent font-mono"
                   >
-                    <option value="->>">──▶ Solid Call (-&gt;&gt;)</option>
-                    <option value="-->>">- -▶ Dashed Reply (--&gt;&gt;)</option>
-                    <option value="->>+">──▶+ Call &amp; Activate</option>
-                    <option value="-->>-">- -▶- Reply &amp; Deactivate</option>
-                    <option value="-x">──✕ Async / Error (-x)</option>
+                    {SEQ_ARROW_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {!SEQ_ARROW_OPTIONS.some((opt) => opt.value === s.arrow) && (
+                      <option value={s.arrow}>{s.arrow}</option>
+                    )}
                   </select>
                 )}
                 <select
@@ -1818,7 +1667,7 @@ export const StructuredMermaidVisualBuilder: React.FC<{
                                     ki === cardIdx
                                       ? {
                                           ...item,
-                                          priority: e.target.value as KanbanCardItem['priority']
+                                          priority: e.target.value
                                         }
                                       : item
                                   )
@@ -1829,10 +1678,16 @@ export const StructuredMermaidVisualBuilder: React.FC<{
                         }}
                         className="flex-1 px-1 py-0.5 rounded-sm bg-app border border-subtle text-primary"
                       >
-                        <option value="Very High">🔥 Very High</option>
-                        <option value="High">⬆️ High</option>
-                        <option value="Normal">• Normal</option>
-                        <option value="Low">⬇️ Low</option>
+                        <option value="">• No priority</option>
+                        {KANBAN_PRIORITIES.map((prio) => (
+                          <option key={prio} value={prio}>
+                            {prio}
+                          </option>
+                        ))}
+                        {card.priority &&
+                          !(KANBAN_PRIORITIES as readonly string[]).includes(card.priority) && (
+                            <option value={card.priority}>{card.priority}</option>
+                          )}
                       </select>
                     </div>
                   </div>
@@ -1852,7 +1707,7 @@ export const StructuredMermaidVisualBuilder: React.FC<{
                               id: `card-${Date.now()}`,
                               title: `Task ${c.cards.length + 1}`,
                               assigned: '',
-                              priority: 'Normal' as const
+                              priority: ''
                             }
                           ]
                         }
