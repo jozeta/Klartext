@@ -51,6 +51,7 @@ import {
   resolveTemplateCwd
 } from '../../security/template-command-policy'
 import { MultiRootRegistry, atomicWriteFile } from '../../workspace/multi-root-registry'
+import { PRINT_WINDOW_OPTIONS, renderHtmlToPdf } from '../../export/pdf-render'
 import { AssetAndDocumentService } from '../../assets/asset-service'
 import { RecoveryService } from '../../recovery/recovery-service'
 import { MultiRootWatcher } from '../../watcher/multi-root-watcher'
@@ -891,26 +892,16 @@ export function registerAllIpcHandlers(
     outputPath = outputPath || defaultPdfOut
 
     const html = await exportService.generateStandaloneHtml(input)
-    const printWin = new BrowserWindow({
-      show: false,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true
-      }
+    const pdfBuffer = await renderHtmlToPdf(html, {
+      createWindow: () =>
+        new BrowserWindow({
+          ...PRINT_WINDOW_OPTIONS,
+          webPreferences: { ...PRINT_WINDOW_OPTIONS.webPreferences }
+        }),
+      tmpRoot: app.getPath('temp')
     })
-
-    try {
-      await printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
-      const pdfBuffer = await printWin.webContents.printToPDF({
-        printBackground: true,
-        pageSize: 'A4'
-      })
-      await atomicWriteFile(outputPath, pdfBuffer)
-      return { outputPath, sizeBytes: pdfBuffer.length }
-    } finally {
-      printWin.destroy()
-    }
+    await atomicWriteFile(outputPath, pdfBuffer)
+    return { outputPath, sizeBytes: pdfBuffer.length }
   })
 
   ipcMain.handle(IPC_CHANNELS.EXPORT_DOCX, async (_e, rawInput) => {
