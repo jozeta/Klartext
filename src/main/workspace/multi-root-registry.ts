@@ -1,3 +1,4 @@
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { WorkspaceManifestSchema, PerRootConfigSchema, type WorkspaceManifest } from '../../shared/schemas'
@@ -37,16 +38,42 @@ export async function renameWithRetry(
   }
 }
 
-export async function atomicWriteFile(filePath: string, content: string | Buffer): Promise<void> {
+/** A temp file name next to `filePath` that no other write (in this or another process) uses. */
+function uniqueTempPath(filePath: string): string {
+  return `${filePath}.klartext-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp`
+}
+
+// Writes to the same file run one after another, so concurrent saves can't interleave their
+// renames: the last write started is the one left on disk, and every write resolves or rejects on
+// its own. The key is the resolved path; entries are removed once their queue is empty.
+const writeQueues = new Map<string, Promise<void>>()
+
+export function atomicWriteFile(filePath: string, content: string | Buffer): Promise<void> {
+  const key = path.resolve(filePath)
+  const previous = writeQueues.get(key) ?? Promise.resolve()
+  const run = previous.then(() => writeThroughTempFile(filePath, content))
+  // The queue continues after a failed write; the caller still sees the rejection through `run`.
+  const tail = run.catch(() => undefined)
+  writeQueues.set(key, tail)
+  void tail.then(() => {
+    if (writeQueues.get(key) === tail) writeQueues.delete(key)
+  })
+  return run
+}
+
+async function writeThroughTempFile(filePath: string, content: string | Buffer): Promise<void> {
   const dir = path.dirname(filePath)
   await fs.promises.mkdir(dir, { recursive: true })
-  const tmpPath = `${filePath}.klartext-${process.pid}-${Date.now()}.tmp`
-  await fs.promises.writeFile(tmpPath, content)
+  const tmpPath = uniqueTempPath(filePath)
   try {
+    await fs.promises.writeFile(tmpPath, content, { flag: 'wx' })
     await renameWithRetry(tmpPath, filePath)
   } catch (err) {
-    // Don't leave a stray .tmp file next to the user's document.
-    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined)
+    // Don't leave a stray .tmp file next to the user's document (but never remove a file this
+    // write didn't create: EEXIST means the name was taken).
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+      await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined)
+    }
     throw err
   }
 }
@@ -54,12 +81,12 @@ export async function atomicWriteFile(filePath: string, content: string | Buffer
 /** Synchronous variant of atomicWriteFile for state that is saved from synchronous code paths. */
 export function atomicWriteFileSync(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.klartext-${process.pid}-${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, content, 'utf-8')
+  const tmpPath = uniqueTempPath(filePath)
   try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', flag: 'wx' })
     fs.renameSync(tmpPath, filePath)
   } catch (err) {
-    fs.rmSync(tmpPath, { force: true })
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(tmpPath, { force: true })
     throw err
   }
 }

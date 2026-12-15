@@ -66,6 +66,56 @@ const RAG_STOP_WORDS = new Set([
   'from'
 ])
 
+/** An error reported by the model server inside its response stream (Ollama's `{"error": ...}`). */
+export class ModelStreamError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ModelStreamError'
+  }
+}
+
+/**
+ * Reads an NDJSON body (Ollama's streaming format) and calls `onObject` for each JSON line. Lines
+ * that aren't valid JSON are skipped; a line with an `error` field throws a ModelStreamError.
+ */
+async function readNdjson(
+  body: ReadableStream<Uint8Array>,
+  onObject: (obj: Record<string, unknown>) => void
+): Promise<void> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const handleLine = (line: string) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return
+    }
+    if (!parsed || typeof parsed !== 'object') return
+    const obj = parsed as Record<string, unknown>
+    if (obj.error !== undefined && obj.error !== null && obj.error !== '') {
+      throw new ModelStreamError(String(obj.error))
+    }
+    onObject(obj)
+  }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) handleLine(line)
+    }
+    handleLine(buffer + decoder.decode())
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export class LocalAIOrchestrator {
   private activeControllers = new Map<string, AbortController>()
 
@@ -150,19 +200,40 @@ export class LocalAIOrchestrator {
     }
   }
 
+  /**
+   * Pulls a model with Ollama's streaming progress, so a pull that takes many minutes is not cut off
+   * by fetch's headers timeout. `cancelPull(modelTag)` aborts it.
+   */
   async pullOllamaModel(modelTag: string): Promise<{ ok: boolean; status: string }> {
     const baseUrl = this.getValidatedBaseUrl()
     const url = new URL('/api/pull', baseUrl)
-    const res = await fetch(url.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: modelTag, stream: false })
-    })
-    if (!res.ok) {
-      throw new Error(`Failed to pull model "${modelTag}": HTTP ${res.status}`)
+    const key = `pull:${modelTag}`
+    const controller = new AbortController()
+    this.activeControllers.get(key)?.abort()
+    this.activeControllers.set(key, controller)
+    try {
+      const res = await fetch(url.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ name: modelTag, stream: true })
+      })
+      if (!res.ok || !res.body) {
+        throw new Error(`Failed to pull model "${modelTag}": HTTP ${res.status}`)
+      }
+      let status = ''
+      await readNdjson(res.body, (obj) => {
+        if (typeof obj.status === 'string') status = obj.status
+      })
+      return { ok: true, status: status || 'success' }
+    } finally {
+      if (this.activeControllers.get(key) === controller) this.activeControllers.delete(key)
     }
-    const body = (await res.json()) as { status?: string }
-    return { ok: true, status: body.status || 'success' }
+  }
+
+  /** Aborts a running `pullOllamaModel(modelTag)`. */
+  cancelPull(modelTag: string): boolean {
+    return this.cancelStream(`pull:${modelTag}`)
   }
 
   cancelStream(requestId: string): boolean {
@@ -246,39 +317,18 @@ export class LocalAIOrchestrator {
           throw new Error(`Local AI request failed with status ${res.status}`)
         }
 
-        const reader = res.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        let reading = true
-
-        while (reading) {
-          const { done, value } = await reader.read()
-          if (done) {
-            reading = false
-            break
+        await readNdjson(res.body, (obj) => {
+          const message = obj.message as { content?: unknown } | undefined
+          const token = typeof message?.content === 'string' ? message.content : ''
+          if (token) {
+            accumulated += token
+            onChunk({
+              requestId: params.requestId,
+              chunk: token,
+              done: false
+            })
           }
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() || ''
-
-          for (const line of lines) {
-            const trimmed = line.trim()
-            if (!trimmed) continue
-            const parsed = JSON.parse(trimmed) as {
-              message?: { content?: string }
-              done?: boolean
-            }
-            const token = parsed.message?.content || ''
-            if (token) {
-              accumulated += token
-              onChunk({
-                requestId: params.requestId,
-                chunk: token,
-                done: false
-              })
-            }
-          }
-        }
+        })
       } else {
         // OpenAI-compatible SSE (/v1/chat/completions)
         const url = new URL('/v1/chat/completions', baseUrl)
@@ -355,7 +405,12 @@ export class LocalAIOrchestrator {
       return cleanedFullText
     } catch (err: any) {
       const isAbort = err?.name === 'AbortError'
-      if (!isAbort && !params.disableBuiltInFallback) {
+      // The rule-based fallback only stands in when the model server couldn't be used at all. Once
+      // the model has produced output, or the server reported an error itself, the user sees the
+      // error and keeps the partial output instead of having it silently replaced.
+      const canFallBack =
+        !isAbort && !params.disableBuiltInFallback && !accumulated && !(err instanceof ModelStreamError)
+      if (canFallBack) {
         const fallbackText = generateBuiltInBilingualFallback(params)
         onChunk({
           requestId: params.requestId,

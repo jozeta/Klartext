@@ -2,8 +2,9 @@ import fs from 'fs'
 import path from 'path'
 import zlib from 'zlib'
 import { MultiRootRegistry, atomicWriteFile } from '../workspace/multi-root-registry'
+import { isStrictSubpath } from '../security/path-guard'
 import { renderMarkdownDocument, extractFrontmatter } from '../../shared/markdown/pipeline'
-import { htmlToCleanMarkdown } from '../../shared/markdown/export-formats'
+import { extractHtmlMetadata, htmlToCleanMarkdown } from '../../shared/markdown/export-formats'
 
 const NORDIC_EXPORT_STYLES = `
   :root {
@@ -289,6 +290,48 @@ export function generateDocxBufferFromMarkdown(markdown: string, title?: string)
   ])
 }
 
+/** Image types the HTML/PDF export inlines, by extension. Nothing else is ever inlined. */
+const INLINE_IMAGE_TYPES = new Map<string, string>([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+  ['.svg', 'image/svg+xml'],
+  ['.avif', 'image/avif'],
+  ['.bmp', 'image/bmp'],
+  ['.ico', 'image/x-icon']
+])
+
+/** How much of a page the URL preview reads: titles and descriptions sit at the top. */
+export const URL_METADATA_MAX_BYTES = 512 * 1024
+/** How much of a page the Web Clipper reads. */
+export const WEB_CLIP_MAX_BYTES = 4 * 1024 * 1024
+
+/**
+ * Reads a response body as UTF-8 text, at most `maxBytes` of it; the rest is never downloaded.
+ * A hostile or endless page can't fill memory or keep the parser busy.
+ */
+export async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const room = maxBytes - total
+      const part = value.byteLength > room ? value.subarray(0, room) : value
+      chunks.push(part)
+      total += part.byteLength
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  return new TextDecoder('utf-8').decode(Buffer.concat(chunks))
+}
+
 export class ExportService {
   constructor(private registry: MultiRootRegistry) {}
 
@@ -306,33 +349,24 @@ export class ExportService {
 
     let bodyHtml = rendered.html
 
-    // Inline local klartext-asset://<rootId>/<path> images as Base64 data URIs when requested
+    // Inline local klartext-asset://<rootId>/<path> images as Base64 data URIs when requested.
+    // Only image files from the document's own root are inlined: `![](.env)` or a reference into
+    // another root must not copy that file into an export the user may share.
     if (params.inlineAssets !== false) {
-      const assetRegex = /src="klartext-asset:\/\/([^/]+)\/([^"]+)"/g
+      const assetRegex = /src="klartext-asset:\/\/([^/"]+)\/([^"]+)"/g
       const matches = Array.from(bodyHtml.matchAll(assetRegex))
       for (const m of matches) {
         const [fullAttr, rId, encodedRel] = m
         try {
-          const decodedRel = decodeURIComponent(encodedRel)
+          if (decodeURIComponent(rId) !== params.rootId) continue
           const absAsset = this.registry.pathGuard.resolveScopedPath(
-            decodeURIComponent(rId),
-            decodedRel
+            params.rootId,
+            decodeURIComponent(encodedRel)
           )
-          if (fs.existsSync(absAsset)) {
-            const ext = path.extname(absAsset).toLowerCase()
-            const mime =
-              ext === '.svg'
-                ? 'image/svg+xml'
-                : ext === '.jpg' || ext === '.jpeg'
-                  ? 'image/jpeg'
-                  : ext === '.gif'
-                    ? 'image/gif'
-                    : ext === '.webp'
-                      ? 'image/webp'
-                      : 'image/png'
-            const base64 = (await fs.promises.readFile(absAsset)).toString('base64')
-            bodyHtml = bodyHtml.replace(fullAttr, `src="data:${mime};base64,${base64}"`)
-          }
+          const base64AndMime = await this.readInlineImage(params.rootId, absAsset)
+          if (!base64AndMime) continue
+          const [mime, base64] = base64AndMime
+          bodyHtml = bodyHtml.replace(fullAttr, `src="data:${mime};base64,${base64}"`)
         } catch {
           // Keep original reference if asset missing
         }
@@ -358,6 +392,28 @@ export class ExportService {
   </article>
 </body>
 </html>`
+  }
+
+  /**
+   * Reads an image for inlining: [mime type, base64], or null. The type is decided by the real
+   * file's name after resolving symlinks (a `logo.png` link to `.env` is refused), the real file
+   * must stay inside the document's root, and the file is opened once (not following a final
+   * symlink) and checked through that handle before it is read.
+   */
+  private async readInlineImage(rootId: string, absAsset: string): Promise<[string, string] | null> {
+    const realAsset = await fs.promises.realpath(absAsset)
+    if (!isStrictSubpath(this.registry.pathGuard.getRoot(rootId).realPath, realAsset)) return null
+    const mime = INLINE_IMAGE_TYPES.get(path.extname(realAsset).toLowerCase())
+    if (!mime) return null
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0
+    const handle = await fs.promises.open(realAsset, fs.constants.O_RDONLY | noFollow)
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile()) return null
+      return [mime, (await handle.readFile()).toString('base64')]
+    } finally {
+      await handle.close()
+    }
   }
 
   async exportToHtmlFile(params: {
@@ -418,8 +474,8 @@ export class ExportService {
           'User-Agent': 'Klartext-Markdown-Editor/1.3'
         }
       })
-      const rawHtml = await res.text()
-      const parsed = htmlToCleanMarkdown(rawHtml, url)
+      const rawHtml = await readBodyCapped(res, URL_METADATA_MAX_BYTES)
+      const parsed = extractHtmlMetadata(rawHtml, url)
       return {
         url,
         title: parsed.title || domain,
@@ -459,7 +515,7 @@ export class ExportService {
           'User-Agent': 'Klartext-Markdown-Editor/1.3'
         }
       })
-      const rawHtml = await res.text()
+      const rawHtml = await readBodyCapped(res, WEB_CLIP_MAX_BYTES)
       const parsed = htmlToCleanMarkdown(rawHtml, url)
       return {
         url,

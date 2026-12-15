@@ -14,6 +14,7 @@ import { ExportService } from './export/export-service'
 import { registerAllIpcHandlers } from './ipc/handlers'
 import { requestRendererFlush } from './ipc/flush-before-close'
 import { seedShowcaseDirectory } from '../shared/showcase/seed-showcase'
+import { claimSingleInstance } from './single-instance'
 
 // Register custom scheme privileges before app ready
 protocol.registerSchemesAsPrivileged([
@@ -31,6 +32,14 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null
 // Set when the user quits (Cmd+Q, menu, app.quit()); window close handlers then finish the quit.
 let quitRequested = false
+
+// The single-instance lock is tied to Electron's userData folder. A custom data folder (used by the
+// E2E tests and for portable setups) gets its own Electron folder, and so its own lock, so it can run
+// next to a normal Klartext without either one quitting.
+if (process.env.KLARTEXT_USER_DATA_DIR) {
+  app.setPath('userData', path.join(path.resolve(process.env.KLARTEXT_USER_DATA_DIR), 'electron'))
+}
+const hasSingleInstanceLock = claimSingleInstance(app, () => mainWindow)
 
 function createDefaultStarterWorkspace(registry: MultiRootRegistry, userDataDir: string): void {
   const starterDir = path.join(userDataDir, 'Starter-Workspace')
@@ -107,6 +116,8 @@ function createWindow(
           isMaximized,
           isFullScreen
         }
+      }).catch((err) => {
+        console.warn('Could not save the window position:', err?.message ?? err)
       })
     } catch {
       // Ignore if window state is unavailable during shutdown
@@ -183,6 +194,7 @@ function createWindow(
 }
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
   const userDataDir = process.env.KLARTEXT_USER_DATA_DIR || app.getPath('userData')
   const registry = new MultiRootRegistry(userDataDir)
   if (process.env.KLARTEXT_SEED_STARTER === '1') {

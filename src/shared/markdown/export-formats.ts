@@ -6,6 +6,16 @@
  */
 
 import { decodeCharacterReferences } from './character-references'
+import {
+  firstElementInner,
+  metaTags,
+  parseAttributes,
+  replaceElements,
+  replaceTags,
+  stripComments,
+  stripTags,
+  trimLineEnds
+} from './html-scan'
 
 export type SlideSplitMode = 'auto' | 'hr' | 'h1-h2' | 'all-headings'
 
@@ -344,8 +354,61 @@ function decodeHtmlEntities(str: string): string {
   return decodeCharacterReferences(str).replace(/\u00a0/g, ' ')
 }
 
+function domainOf(sourceUrl: string): string {
+  try {
+    return sourceUrl ? new URL(sourceUrl).hostname.replace(/^www\./, '') : ''
+  } catch {
+    return ''
+  }
+}
+
+function cleanText(text: string): string {
+  return decodeHtmlEntities(text.replace(/\s+/g, ' ').trim())
+}
+
 /**
- * 4.1 & 4.2 Extract metadata and clean Markdown from raw HTML
+ * Title and description of a web page (og:title, then <title>; description, then og:description).
+ * Runs in linear time: the HTML comes from any page a user links to.
+ */
+export function extractHtmlMetadata(
+  rawHtml: string,
+  sourceUrl = ''
+): { title: string; description: string; domain: string } {
+  const metas = metaTags(rawHtml)
+  const metaContent = (attr: 'name' | 'property', key: string): string => {
+    for (const m of metas) {
+      const content = m.get('content')
+      if (content && (m.get(attr) ?? '').toLowerCase() === key) return content
+    }
+    return ''
+  }
+  const titleSource = metaContent('property', 'og:title') || firstElementInner(rawHtml, 'title') || ''
+  const descSource =
+    metaContent('name', 'description') || metaContent('property', 'og:description')
+  return {
+    title: cleanText(titleSource),
+    description: cleanText(descSource),
+    domain: domainOf(sourceUrl)
+  }
+}
+
+function resolveAgainst(url: string, sourceUrl: string): string {
+  const trimmed = url.trim()
+  if (sourceUrl && trimmed.startsWith('/')) {
+    try {
+      return new URL(trimmed, sourceUrl).toString()
+    } catch {
+      // keep relative
+    }
+  }
+  return trimmed
+}
+
+/**
+ * 4.1 & 4.2 Extract metadata and clean Markdown from raw HTML.
+ *
+ * Every step scans forward (see html-scan.ts) instead of using backtracking regular expressions, so a
+ * hostile page with thousands of unclosed tags can't stall the main process.
  */
 export function htmlToCleanMarkdown(
   rawHtml: string,
@@ -357,118 +420,93 @@ export function htmlToCleanMarkdown(
   bodyMarkdown: string
   fullMarkdown: string
 } {
-  let domain = ''
-  try {
-    if (sourceUrl) {
-      domain = new URL(sourceUrl).hostname.replace(/^www\./, '')
-    }
-  } catch {
-    domain = ''
-  }
-
-  // Extract <title> or og:title
-  const titleMatch =
-    rawHtml.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
-    rawHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i) ||
-    rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
-  const rawTitle = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/\s+/g, ' ').trim()) : ''
-
-  // Extract description
-  const descMatch =
-    rawHtml.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ||
-    rawHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i) ||
-    rawHtml.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
-    rawHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i)
-  const description = descMatch
-    ? decodeHtmlEntities(descMatch[1].replace(/\s+/g, ' ').trim())
-    : ''
+  const { title: rawTitle, description, domain } = extractHtmlMetadata(rawHtml, sourceUrl)
 
   // Prefer <article> or <main>, fallback to <body>
-  const articleMatch =
-    rawHtml.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
-    rawHtml.match(/<main[^>]*>([\s\S]*?)<\/main>/i) ||
-    rawHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
-  let html = articleMatch ? articleMatch[1] : rawHtml
+  let html =
+    firstElementInner(rawHtml, 'article') ??
+    firstElementInner(rawHtml, 'main') ??
+    firstElementInner(rawHtml, 'body') ??
+    rawHtml
 
   // Strip scripts, styles, nav, footer, header, noscript, svg
-  html = html
-    .replace(/<(script|style|noscript|nav|footer|aside|iframe|svg)[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
+  html = replaceElements(
+    html,
+    ['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'svg'],
+    () => ''
+  )
+  html = stripComments(html)
 
   // Text keeps its character references until the single decode after the last tag is stripped:
   // decoding earlier would decode twice (`&amp;lt;` -> `<`) and let `&lt;b&gt;` text be stripped as a tag.
 
   // Convert <pre><code>...</code></pre>
-  html = html.replace(/<pre[^>]*>\s*(?:<code[^>]*>)?([\s\S]*?)(?:<\/code>)?\s*<\/pre>/gi, (_m, code) => {
-    const cleanCode = code.replace(/<[^>]+>/g, '').trim()
-    return `\n\n\`\`\`\n${cleanCode}\n\`\`\`\n\n`
+  html = replaceElements(html, ['pre'], (_n, _a, inner) => {
+    let code = inner.trimStart()
+    if (/^<code[\s>]/i.test(code)) {
+      const gt = code.indexOf('>')
+      code = gt === -1 ? code : code.slice(gt + 1)
+    }
+    code = code.trimEnd()
+    if (code.toLowerCase().endsWith('</code>')) code = code.slice(0, -'</code>'.length)
+    return `\n\n\`\`\`\n${stripTags(code).trim()}\n\`\`\`\n\n`
   })
 
   // Convert headings h1-h6
-  html = html.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level, inner) => {
-    const text = inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  html = replaceElements(html, ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], (name, _a, inner) => {
+    const text = stripTags(inner).replace(/\s+/g, ' ').trim()
     if (!decodeHtmlEntities(text).trim()) return ''
-    return `\n\n${'#'.repeat(Number(level))} ${text}\n\n`
+    return `\n\n${'#'.repeat(Number(name[1]))} ${text}\n\n`
   })
 
   // Convert links <a href="...">text</a>
-  html = html.replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, inner) => {
-    const text = inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  html = replaceElements(html, ['a'], (_n, attrs, inner) => {
+    const href = parseAttributes(attrs).get('href')
+    if (!href || /["']/.test(href)) return null
+    const text = stripTags(inner).replace(/\s+/g, ' ').trim()
     if (!decodeHtmlEntities(text).trim()) return ''
-    let resolvedUrl = href.trim()
-    if (sourceUrl && resolvedUrl.startsWith('/')) {
-      try {
-        resolvedUrl = new URL(resolvedUrl, sourceUrl).toString()
-      } catch {
-        // keep relative
-      }
-    }
-    return `[${text}](${resolvedUrl})`
+    return `[${text}](${resolveAgainst(href, sourceUrl)})`
   })
 
   // Convert images <img src="..." alt="...">
-  html = html.replace(/<img[^>]+src=["']([^"']+)["'][^>]*>/gi, (fullTag, src) => {
-    const altMatch = fullTag.match(/alt=["']([^"']*)["']/i)
-    const alt = altMatch ? altMatch[1].trim() : 'Image'
-    let resolvedSrc = src.trim()
-    if (sourceUrl && resolvedSrc.startsWith('/')) {
-      try {
-        resolvedSrc = new URL(resolvedSrc, sourceUrl).toString()
-      } catch {
-        // keep
-      }
-    }
-    return `\n![${alt}](${resolvedSrc})\n`
+  html = replaceTags(html, ['img'], (_n, attrs, isEnd) => {
+    if (isEnd) return ''
+    const parsed = parseAttributes(attrs)
+    const src = parsed.get('src')
+    if (!src) return ''
+    const alt = parsed.has('alt') ? (parsed.get('alt') ?? '').trim() : 'Image'
+    return `\n![${alt}](${resolveAgainst(src, sourceUrl)})\n`
   })
 
   // Convert bold, italic, inline code
-  html = html
-    .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**')
-    .replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, '*$2*')
-    .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
+  html = replaceElements(html, ['strong', 'b'], (_n, _a, inner) => `**${inner}**`)
+  html = replaceElements(html, ['em', 'i'], (_n, _a, inner) => `*${inner}*`)
+  html = replaceElements(html, ['code'], (_n, _a, inner) => `\`${inner}\``)
 
   // Convert blockquotes
-  html = html.replace(/<blockquote[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
-    const text = inner.replace(/<[^>]+>/g, '').trim()
+  html = replaceElements(html, ['blockquote'], (_n, _a, inner) => {
+    const text = stripTags(inner).trim()
     return `\n\n> ${text.split(/\r?\n/).join('\n> ')}\n\n`
   })
 
   // Convert list items
-  html = html.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner) => {
-    const text = inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  html = replaceElements(html, ['li'], (_n, _a, inner) => {
+    const text = stripTags(inner).replace(/\s+/g, ' ').trim()
     return decodeHtmlEntities(text).trim() ? `\n- ${text}` : ''
   })
-  html = html.replace(/<\/?(ul|ol)[^>]*>/gi, '\n')
+  html = replaceTags(html, ['ul', 'ol'], () => '\n')
 
   // Convert paragraphs and line breaks
-  html = html
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, '\n\n$1\n\n')
-    .replace(/<\/?(div|section|header|main|article|tr|td|th|table)[^>]*>/gi, '\n')
+  html = replaceTags(html, ['br'], () => '\n')
+  html = replaceElements(html, ['p'], (_n, _a, inner) => `\n\n${inner}\n\n`)
+  html = replaceTags(
+    html,
+    ['div', 'section', 'header', 'main', 'article', 'tr', 'td', 'th', 'table'],
+    () => '\n'
+  )
 
   // Strip remaining HTML tags
-  const stripped = decodeHtmlEntities(html.replace(/<[^>]+>/g, ''))
-    .replace(/[ \t]+\n/g, '\n')
+  const stripped = trimLineEnds(decodeHtmlEntities(stripTags(html)))
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 
