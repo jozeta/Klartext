@@ -7,6 +7,8 @@ import { test, expect, _electron as electron, type Page } from '@playwright/test
 
 // The app's version, from its one source (Playwright runs from the repo root).
 const APP_VERSION = (JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as { version: string }).version
+// The mock update feed always announces a newer version than the app's own.
+const MOCK_LATEST_VERSION = `${Number(APP_VERSION.split('.')[0]) + 1}.0.0`
 
 // CodeMirror only renders the lines near the visible viewport, so in a small window (CI screens are
 // about 1024x768) a widget further down the document doesn't exist in the DOM yet. Scroll the
@@ -573,9 +575,9 @@ test.describe('Klartext Electron End-to-End Verification (All 17 Critical User J
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            tag_name: 'v1.6.0',
-            html_url: 'https://github.com/jozeta/Klartext/releases/tag/v1.6.0',
-            body: 'Release notes for Klartext v1.6.0',
+            tag_name: `v${MOCK_LATEST_VERSION}`,
+            html_url: `https://github.com/jozeta/Klartext/releases/tag/v${MOCK_LATEST_VERSION}`,
+            body: `Release notes for Klartext v${MOCK_LATEST_VERSION}`,
             published_at: '2026-10-23T12:00:00Z'
           })
         )
@@ -1232,7 +1234,7 @@ test.describe('Klartext Electron End-to-End Verification (All 17 Critical User J
       )
       expect(mockUpdateRes.ok).toBe(true)
       expect(mockUpdateRes.currentVersion).toBe(APP_VERSION)
-      expect(mockUpdateRes.latestVersion).toBe('1.6.0')
+      expect(mockUpdateRes.latestVersion).toBe(MOCK_LATEST_VERSION)
       expect(mockUpdateRes.updateAvailable).toBe(true)
 
       // Verify all settings, panel visibility, sidebar tab, workspace order, saved themes, update interval, and open tabs are persisted

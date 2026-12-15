@@ -401,7 +401,9 @@ export class ExportService {
    * symlink) and checked through that handle before it is read.
    */
   private async readInlineImage(rootId: string, absAsset: string): Promise<[string, string] | null> {
-    const realAsset = await fs.promises.realpath(absAsset)
+    // Same function as the path guard uses for the root: on Windows the async realpath expands
+    // 8.3 short names (RUNNER~1) and the sync one doesn't, so mixing them breaks the comparison.
+    const realAsset = fs.realpathSync(absAsset)
     if (!isStrictSubpath(this.registry.pathGuard.getRoot(rootId).realPath, realAsset)) return null
     const mime = INLINE_IMAGE_TYPES.get(path.extname(realAsset).toLowerCase())
     if (!mime) return null

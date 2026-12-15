@@ -209,8 +209,13 @@ export class GitRepoInstance {
    */
   private async worktreeContainsRoot(): Promise<boolean> {
     try {
-      const top = fs.realpathSync((await this.git.raw(['rev-parse', '--show-toplevel'])).trim())
-      const root = fs.realpathSync(this.rootPath)
+      // .native expands Windows 8.3 short names the way git reports paths; compare without case there.
+      const canon = (p: string) => {
+        const real = fs.realpathSync.native(p)
+        return process.platform === 'win32' ? real.toLowerCase() : real
+      }
+      const top = canon((await this.git.raw(['rev-parse', '--show-toplevel'])).trim())
+      const root = canon(this.rootPath)
       // Exact match only: a work tree above the root would let a crafted repository make git
       // read folders outside it (a subfolder inside a submodule therefore has no git).
       return path.relative(top, root) === ''

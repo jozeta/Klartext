@@ -71,9 +71,11 @@ describe('Git hardening: repository-controlled config cannot run commands', () =
     await expect(instance.checkoutBranch('main')).rejects.toThrow(/Git disabled/)
     expect(fs.existsSync(marker)).toBe(false)
 
-    // Sanity check: plain git really would have run the script.
-    git(repo, 'status', '--porcelain')
-    expect(fs.existsSync(marker)).toBe(true)
+    // Sanity check: plain git really would have run the script (a shell script, so not on Windows).
+    if (process.platform !== 'win32') {
+      git(repo, 'status', '--porcelain')
+      expect(fs.existsSync(marker)).toBe(true)
+    }
   })
 
   it.each([
