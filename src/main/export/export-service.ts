@@ -289,6 +289,19 @@ export function generateDocxBufferFromMarkdown(markdown: string, title?: string)
   ])
 }
 
+/** Image types the HTML/PDF export inlines, by extension. Nothing else is ever inlined. */
+const INLINE_IMAGE_TYPES = new Map<string, string>([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+  ['.svg', 'image/svg+xml'],
+  ['.avif', 'image/avif'],
+  ['.bmp', 'image/bmp'],
+  ['.ico', 'image/x-icon']
+])
+
 /** How much of a page the URL preview reads: titles and descriptions sit at the top. */
 export const URL_METADATA_MAX_BYTES = 512 * 1024
 /** How much of a page the Web Clipper reads. */
@@ -335,33 +348,26 @@ export class ExportService {
 
     let bodyHtml = rendered.html
 
-    // Inline local klartext-asset://<rootId>/<path> images as Base64 data URIs when requested
+    // Inline local klartext-asset://<rootId>/<path> images as Base64 data URIs when requested.
+    // Only image files from the document's own root are inlined: `![](.env)` or a reference into
+    // another root must not copy that file into an export the user may share.
     if (params.inlineAssets !== false) {
-      const assetRegex = /src="klartext-asset:\/\/([^/]+)\/([^"]+)"/g
+      const assetRegex = /src="klartext-asset:\/\/([^/"]+)\/([^"]+)"/g
       const matches = Array.from(bodyHtml.matchAll(assetRegex))
       for (const m of matches) {
         const [fullAttr, rId, encodedRel] = m
         try {
-          const decodedRel = decodeURIComponent(encodedRel)
+          if (decodeURIComponent(rId) !== params.rootId) continue
           const absAsset = this.registry.pathGuard.resolveScopedPath(
-            decodeURIComponent(rId),
-            decodedRel
+            params.rootId,
+            decodeURIComponent(encodedRel)
           )
-          if (fs.existsSync(absAsset)) {
-            const ext = path.extname(absAsset).toLowerCase()
-            const mime =
-              ext === '.svg'
-                ? 'image/svg+xml'
-                : ext === '.jpg' || ext === '.jpeg'
-                  ? 'image/jpeg'
-                  : ext === '.gif'
-                    ? 'image/gif'
-                    : ext === '.webp'
-                      ? 'image/webp'
-                      : 'image/png'
-            const base64 = (await fs.promises.readFile(absAsset)).toString('base64')
-            bodyHtml = bodyHtml.replace(fullAttr, `src="data:${mime};base64,${base64}"`)
-          }
+          const mime = INLINE_IMAGE_TYPES.get(path.extname(absAsset).toLowerCase())
+          if (!mime) continue
+          const stat = await fs.promises.stat(absAsset)
+          if (!stat.isFile()) continue
+          const base64 = (await fs.promises.readFile(absAsset)).toString('base64')
+          bodyHtml = bodyHtml.replace(fullAttr, `src="data:${mime};base64,${base64}"`)
         } catch {
           // Keep original reference if asset missing
         }
