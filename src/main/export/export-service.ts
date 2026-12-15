@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import zlib from 'zlib'
 import { MultiRootRegistry, atomicWriteFile } from '../workspace/multi-root-registry'
+import { isStrictSubpath } from '../security/path-guard'
 import { renderMarkdownDocument, extractFrontmatter } from '../../shared/markdown/pipeline'
 import { extractHtmlMetadata, htmlToCleanMarkdown } from '../../shared/markdown/export-formats'
 
@@ -362,11 +363,9 @@ export class ExportService {
             params.rootId,
             decodeURIComponent(encodedRel)
           )
-          const mime = INLINE_IMAGE_TYPES.get(path.extname(absAsset).toLowerCase())
-          if (!mime) continue
-          const stat = await fs.promises.stat(absAsset)
-          if (!stat.isFile()) continue
-          const base64 = (await fs.promises.readFile(absAsset)).toString('base64')
+          const base64AndMime = await this.readInlineImage(params.rootId, absAsset)
+          if (!base64AndMime) continue
+          const [mime, base64] = base64AndMime
           bodyHtml = bodyHtml.replace(fullAttr, `src="data:${mime};base64,${base64}"`)
         } catch {
           // Keep original reference if asset missing
@@ -393,6 +392,28 @@ export class ExportService {
   </article>
 </body>
 </html>`
+  }
+
+  /**
+   * Reads an image for inlining: [mime type, base64], or null. The type is decided by the real
+   * file's name after resolving symlinks (a `logo.png` link to `.env` is refused), the real file
+   * must stay inside the document's root, and the file is opened once (not following a final
+   * symlink) and checked through that handle before it is read.
+   */
+  private async readInlineImage(rootId: string, absAsset: string): Promise<[string, string] | null> {
+    const realAsset = await fs.promises.realpath(absAsset)
+    if (!isStrictSubpath(this.registry.pathGuard.getRoot(rootId).realPath, realAsset)) return null
+    const mime = INLINE_IMAGE_TYPES.get(path.extname(realAsset).toLowerCase())
+    if (!mime) return null
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0
+    const handle = await fs.promises.open(realAsset, fs.constants.O_RDONLY | noFollow)
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile()) return null
+      return [mime, (await handle.readFile()).toString('base64')]
+    } finally {
+      await handle.close()
+    }
   }
 
   async exportToHtmlFile(params: {

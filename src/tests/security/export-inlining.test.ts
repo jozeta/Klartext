@@ -50,4 +50,28 @@ describe('HTML/PDF export inlines only images from the document’s own root', (
     expect(html).not.toContain(Buffer.from([1, 2, 3]).toString('base64'))
     expect(html).toContain('klartext-asset://root-beta/other.png')
   })
+
+  // Creating symlinks on Windows needs extra privileges.
+  it.skipIf(process.platform === 'win32')(
+    'does not inline a non-image file reached through an image-named symlink',
+    async () => {
+      const alpha = path.join(tmp, 'alpha')
+      fs.symlinkSync(path.join(alpha, '.env'), path.join(alpha, 'assets', 'logo.png'))
+      fs.symlinkSync(path.join(alpha, 'notes.txt'), path.join(alpha, 'assets', 'chart.svg'))
+      const html = await exportDoc('![l](assets/logo.png)\n\n![c](assets/chart.svg)')
+      expect(html).not.toContain(Buffer.from('API_TOKEN=supersecret-value').toString('base64'))
+      expect(html).not.toContain(Buffer.from('private notes').toString('base64'))
+      expect(html).not.toContain('data:image')
+    }
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'still inlines an image reached through a symlink inside the root',
+    async () => {
+      const alpha = path.join(tmp, 'alpha')
+      fs.symlinkSync(path.join(alpha, 'assets', 'pic.png'), path.join(alpha, 'alias.png'))
+      const html = await exportDoc('![a](alias.png)')
+      expect(html).toContain('src="data:image/png;base64,iVBORw=="')
+    }
+  )
 })
