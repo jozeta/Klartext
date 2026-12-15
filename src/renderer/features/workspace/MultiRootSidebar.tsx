@@ -303,8 +303,6 @@ export const MultiRootSidebar: React.FC<{
     sourceRelativePath: string,
     targetRootId: string
   ) => Promise<void> | void
-  /** Unused: the sidebar runs the sync itself so it can show each repository's result. */
-  onSyncAllRepos?: () => Promise<void> | void
   onRefreshGit: () => Promise<void> | void
   onCommitRepo: (rootId: string, message: string) => Promise<void> | void
   onResolveConflictFromGitPanel: (
@@ -366,7 +364,6 @@ export const MultiRootSidebar: React.FC<{
   onDeleteFileInRoot,
   onRenameFileInRoot,
   onMoveFileCrossRoot,
-  onSyncAllRepos: _onSyncAllRepos,
   onRefreshGit,
   onCommitRepo,
   onResolveConflictFromGitPanel,

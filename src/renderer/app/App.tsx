@@ -61,6 +61,7 @@ import {
   tabKeysUnder
 } from '../features/editor/open-tabs'
 import { createCoalescedRunner } from '../features/workspace/coalesced-runner'
+import { createNoteWithFreeName } from '../features/workspace/free-note-name'
 import { DEFAULT_FRONTMATTER_PROPERTIES } from '../../shared/schemas'
 import {
   parseTagListInput,
@@ -4957,10 +4958,6 @@ export const App: React.FC = () => {
                   }
                 }}
                 onMoveFileCrossRoot={handleInitiateCrossRootMove}
-                onSyncAllRepos={async () => {
-                  await window.klartext.gitSyncAll()
-                  await refreshWorkspaceAndTrees()
-                }}
                 onRefreshGit={refreshWorkspaceAndTrees}
                 onCommitRepo={async (rootId, message) => {
                   await window.klartext.gitStage(rootId, ['.'])
@@ -6282,8 +6279,9 @@ export const App: React.FC = () => {
                 .replace(/[^a-zA-Z0-9-_ ]/g, '')
                 .trim()
                 .replace(/\s+/g, '-') || 'Clipped-Note'
-            const relPath = `${safeStem}.md`
-            await window.klartext.createDocument(targetRootId, relPath, markdownContent)
+            const relPath = await createNoteWithFreeName(safeStem, (candidate) =>
+              window.klartext.createDocument(targetRootId, candidate, markdownContent).then(() => undefined)
+            )
             await refreshWorkspaceAndTrees()
             await openDocument(targetRootId, relPath)
           }}
