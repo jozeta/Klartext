@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { app, BrowserWindow, Menu, protocol, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, Menu, nativeImage, protocol, safeStorage, shell } from 'electron'
 import { IPC_CHANNELS } from '../shared/constants'
 import { MultiRootRegistry } from './workspace/multi-root-registry'
 import { AssetAndDocumentService } from './assets/asset-service'
@@ -55,8 +55,12 @@ function createDefaultStarterWorkspace(registry: MultiRootRegistry, userDataDir:
   })
 }
 
-function devIconPath(): string {
-  return path.join(app.getAppPath(), 'build', 'icon.png')
+/** The icon for runs from source; undefined in the packaged app, or when the file can't be read. */
+function devIcon(): Electron.NativeImage | undefined {
+  if (app.isPackaged) return undefined
+  // From the bundle (out/main), not app.getAppPath(): that is out/main itself when started as a file.
+  const image = nativeImage.createFromPath(path.join(__dirname, '../../build/icon.png'))
+  return image.isEmpty() ? undefined : image
 }
 
 function createWindow(
@@ -76,7 +80,7 @@ function createWindow(
     minHeight: 500,
     title: 'Klartext',
     // The packaged app has the icon in its program file; run from source it has to be named.
-    ...(app.isPackaged ? {} : { icon: devIconPath() }),
+    icon: devIcon(),
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     ...(isMac
       ? { trafficLightPosition: { x: 12, y: 10 } }
@@ -201,7 +205,8 @@ function createWindow(
 
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return
-  if (!app.isPackaged) app.dock?.setIcon(devIconPath())
+  const icon = devIcon()
+  if (icon) app.dock?.setIcon(icon)
   const userDataDir = process.env.KLARTEXT_USER_DATA_DIR || app.getPath('userData')
   const registry = new MultiRootRegistry(userDataDir)
   if (process.env.KLARTEXT_SEED_STARTER === '1') {
