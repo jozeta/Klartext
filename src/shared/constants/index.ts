@@ -100,7 +100,7 @@ export const IPC_CHANNELS = {
 
 export const APP_METADATA = {
   name: 'Klartext',
-  version: '1.6.0',
+  version: '1.6.1',
   license: 'MIT License',
   author: 'Johan Zetterström & Klartext Contributors',
   repositoryUrl: 'https://github.com/jozeta/Klartext',

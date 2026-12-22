@@ -1,6 +1,6 @@
 # Klartext
 
-Version: **1.6.0**
+Version: **1.6.1**
 
 **Klartext** is a fast, local-first, cross-platform Markdown editor for macOS, Windows, and Linux. It combines a single-buffer **CodeMirror 6** editing engine (**Source**, **Live Inline Rich / Preview**, and **Split View** modes), interactive **Mermaid** diagrams with a built-in **Visual Diagram Builder**, **Multi-Root Workspaces** with strict per-root asset portability, **Concurrent Multi-Repository Git synchronization**, and an optional **Local AI Assistant** (`127.0.0.1` via Ollama or LM Studio) with a built-in **Hardware & Model Advisor** for English and Swedish.
 
@@ -22,7 +22,11 @@ Version: **1.6.0**
 </tr>
 </table>
 
-## What's new in 1.6.0
+## What's new in 1.6.1
+
+- Klartext has its own icon, in the app, the installer and when run from source.
+
+### 1.6.0
 
 A safety release from a full bug check:
 
