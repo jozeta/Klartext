@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Klartext has its own icon (`build/icon.*`) in the packaged app, the installer and when run from source.
+
 ## [1.6.0] - 2026-12-15
 
 ### Security

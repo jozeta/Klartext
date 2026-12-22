@@ -55,6 +55,10 @@ function createDefaultStarterWorkspace(registry: MultiRootRegistry, userDataDir:
   })
 }
 
+function devIconPath(): string {
+  return path.join(app.getAppPath(), 'build', 'icon.png')
+}
+
 function createWindow(
   preloadPath: string,
   settingsService: SettingsAndCredentialService
@@ -71,6 +75,8 @@ function createWindow(
     minWidth: 760,
     minHeight: 500,
     title: 'Klartext',
+    // The packaged app has the icon in its program file; run from source it has to be named.
+    ...(app.isPackaged ? {} : { icon: devIconPath() }),
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     ...(isMac
       ? { trafficLightPosition: { x: 12, y: 10 } }
@@ -195,6 +201,7 @@ function createWindow(
 
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return
+  if (!app.isPackaged) app.dock?.setIcon(devIconPath())
   const userDataDir = process.env.KLARTEXT_USER_DATA_DIR || app.getPath('userData')
   const registry = new MultiRootRegistry(userDataDir)
   if (process.env.KLARTEXT_SEED_STARTER === '1') {
